@@ -332,9 +332,9 @@
     return graded;
   }
 
-  function pose(sample, normal, feed, params, radius) {
+  function pose(sample, normal, feed, params, radius, fiveAxis) {
     const contact = driveContact(sample, normal, params);
-    const axis = toolAxis(normal, feed, params.leadDeg, params.tiltDeg, true);
+    const axis = toolAxis(normal, feed, params.leadDeg, params.tiltDeg, fiveAxis !== false);
     const center = add(contact, scale(normal, radius));
     return { tip: sub(center, scale(axis, radius)), axis: axis, contact: contact };
   }
@@ -547,6 +547,302 @@
     return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
   }
 
+  // Marching squares over the top-surface heightfield. Nodes with no surface
+  // above them count as below the level, so the contour follows the part
+  // silhouette where the model ends. `resolve` places each edge crossing;
+  // the default interpolates, callers can pass a sharper locator.
+  // Returns [a, b] point pairs in XY.
+  function contourSegments(level, nx, ny, xAt, yAt, heightAt, resolve) {
+    const segments = [];
+    function node(i, j) {
+      const height = heightAt(i, j);
+      return height == null ? -Infinity : height;
+    }
+    const place = resolve || function (ax, ay, az, bx, by, bz) {
+      let t;
+      if (az === -Infinity) t = 0;
+      else if (bz === -Infinity) t = 1;
+      else t = (level - az) / (bz - az);
+      if (!(t > 0) || !(t < 1)) t = Math.min(1, Math.max(0, t));
+      return [ax + (bx - ax) * t, ay + (by - ay) * t];
+    };
+    for (let j = 0; j < ny - 1; j += 1) {
+      for (let i = 0; i < nx - 1; i += 1) {
+        const x0 = xAt[i];
+        const x1 = xAt[i + 1];
+        const y0 = yAt[j];
+        const y1 = yAt[j + 1];
+        const v00 = node(i, j);
+        const v10 = node(i + 1, j);
+        const v11 = node(i + 1, j + 1);
+        const v01 = node(i, j + 1);
+        const b00 = v00 > level;
+        const b10 = v10 > level;
+        const b11 = v11 > level;
+        const b01 = v01 > level;
+        const crossings = [];
+        if (b00 !== b10) crossings.push(place(x0, y0, v00, x1, y0, v10));
+        if (b10 !== b11) crossings.push(place(x1, y0, v10, x1, y1, v11));
+        if (b11 !== b01) crossings.push(place(x1, y1, v11, x0, y1, v01));
+        if (b01 !== b00) crossings.push(place(x0, y1, v01, x0, y0, v00));
+        if (crossings.length === 2) {
+          segments.push([crossings[0], crossings[1]]);
+        } else if (crossings.length === 4) {
+          // Saddle cell: the center height decides which corners pair up.
+          if ((v00 + v10 + v11 + v01) / 4 > level) {
+            segments.push([crossings[0], crossings[1]]);
+            segments.push([crossings[2], crossings[3]]);
+          } else {
+            segments.push([crossings[3], crossings[0]]);
+            segments.push([crossings[1], crossings[2]]);
+          }
+        }
+      }
+    }
+    return segments;
+  }
+
+  // Chain raw contour segments into open polylines by matching endpoints on a
+  // 0.05 mm lattice. Shared cell edges give identical points, so the lattice
+  // only has to absorb float noise.
+  function chainSegments(segments) {
+    function keyOf(point) {
+      return Math.round(point[0] * 20) + "," + Math.round(point[1] * 20);
+    }
+    const ends = new Map();
+    segments.forEach(function (segment, index) {
+      [0, 1].forEach(function (end) {
+        const key = keyOf(segment[end]);
+        let list = ends.get(key);
+        if (!list) {
+          list = [];
+          ends.set(key, list);
+        }
+        list.push({ segment: index, end: end });
+      });
+    });
+    const used = segments.map(function () { return false; });
+    const lines = [];
+    segments.forEach(function (segment, index) {
+      if (used[index]) return;
+      used[index] = true;
+      const line = [segment[0], segment[1]];
+      // Extend off the tail, then off the head, each time claiming the
+      // unused segment that shares the current endpoint key.
+      for (let side = 0; side < 2; side += 1) {
+        let walking = true;
+        while (walking) {
+          const point = side === 0 ? line[line.length - 1] : line[0];
+          const candidates = ends.get(keyOf(point)) || [];
+          walking = false;
+          candidates.forEach(function (candidate) {
+            if (used[candidate.segment] || walking) return;
+            const other = segments[candidate.segment][candidate.end === 0 ? 1 : 0];
+            used[candidate.segment] = true;
+            if (side === 0) line.push(other);
+            else line.unshift(other);
+            walking = true;
+          });
+        }
+      }
+      if (line.length >= 2) lines.push(line);
+    });
+    return lines;
+  }
+
+  // Constant-Z contour finish for steep walls. The tool stays vertical, so B
+  // and C hold zero and every contact rides a contour of the top surface.
+  function generateWaterline(mesh, params) {
+    if (!mesh || typeof mesh.raycast !== "function") {
+      throw new Error("Load an STL model first.");
+    }
+    const stepdown = params.stepdown;
+    const spacing = params.pointSpacing;
+    const retract = params.retract;
+    requirePositive(stepdown, "Stepdown");
+    requirePositive(spacing, "Point spacing");
+    requirePositive(retract, "Retract");
+    requirePositive(params.toolDiameter, "Tool diameter");
+    requirePositive(params.feed, "Feed");
+    requirePositive(params.spindle, "Spindle");
+    const radius = tipRadius(params);
+    const source = mesh;
+    const prepared = prepare(mesh, params);
+    mesh = prepared.mesh;
+
+    const gap = Math.max(spacing, stepdown);
+    // Sample past the model to the stock edge plus a cell, so the silhouette
+    // has empty nodes to cross. Contours live where the surface steps through
+    // the level, including the boundary where the model ends.
+    const domainX0 = Math.min(mesh.bounds.min[0], prepared.stock.min[0]) - spacing;
+    const domainX1 = Math.max(mesh.bounds.max[0], prepared.stock.max[0]) + spacing;
+    const domainY0 = Math.min(mesh.bounds.min[1], prepared.stock.min[1]) - spacing;
+    const domainY1 = Math.max(mesh.bounds.max[1], prepared.stock.max[1]) + spacing;
+    const xAt = [];
+    const yAt = [];
+    const nx = Math.max(3, Math.ceil((domainX1 - domainX0) / spacing) + 1);
+    const ny = Math.max(3, Math.ceil((domainY1 - domainY0) / spacing) + 1);
+    for (let i = 0; i < nx; i += 1) {
+      xAt.push(domainX0 + (i / (nx - 1)) * (domainX1 - domainX0));
+    }
+    for (let j = 0; j < ny; j += 1) {
+      yAt.push(domainY0 + (j / (ny - 1)) * (domainY1 - domainY0));
+    }
+    const heights = new Array(nx * ny);
+    for (let j = 0; j < ny; j += 1) {
+      for (let i = 0; i < nx; i += 1) {
+        const hit = mesh.raycast(xAt[i], yAt[j]);
+        heights[j * nx + i] = hit ? hit.z : null;
+      }
+    }
+    function heightAt(i, j) {
+      return heights[j * nx + i];
+    }
+
+    const top = mesh.bounds.max[2];
+    const bottom = mesh.bounds.min[2];
+    const levels = [];
+    for (let level = top - stepdown * 0.5; level > bottom + 1e-6; level -= stepdown) {
+      levels.push(level);
+    }
+
+    // Bisection along the sampling edge finds where the surface really steps
+    // through the level, instead of the linear guess that drifts up to a full
+    // spacing off a vertical wall.
+    function surfaceZ(x, y) {
+      const hit = mesh.raycast(x, y);
+      return hit ? hit.z : null;
+    }
+    function resolveCross(ax, ay, az, bx, by, bz, level) {
+      const aAbove = az > level;
+      // `known` tracks the t where the surface is on the same side as node a,
+      // `other` the t where it flipped. The crossing lies between them.
+      let known = 0;
+      let other = 1;
+      for (let step = 0; step < 11; step += 1) {
+        const mid = (known + other) / 2;
+        const z = surfaceZ(ax + (bx - ax) * mid, ay + (by - ay) * mid);
+        const above = z != null && z > level;
+        if (above === aAbove) known = mid;
+        else other = mid;
+      }
+      const t = (known + other) / 2;
+      return [ax + (bx - ax) * t, ay + (by - ay) * t];
+    }
+
+    const points = [];
+    let restSkipped = 0;
+    let levelCount = 0;
+    let lastTip = null;
+    levels.forEach(function (level) {
+      const segments = contourSegments(level, nx, ny, xAt, yAt, heightAt, function (ax, ay, az, bx, by, bz) {
+        return resolveCross(ax, ay, az, bx, by, bz, level);
+      });
+      if (!segments.length) return;
+      const lines = chainSegments(segments);
+      if (!lines.length) return;
+      // Greedy nearest ordering, alternating travel direction per contour.
+      const remaining = lines.slice();
+      const ordered = [];
+      while (remaining.length) {
+        let bestIndex = 0;
+        let bestEnd = 1;
+        let bestDistance = Infinity;
+        if (lastTip) {
+          remaining.forEach(function (line, index) {
+            [0, line.length - 1].forEach(function (end) {
+              const distance = Math.hypot(line[end][0] - lastTip[0], line[end][1] - lastTip[1]);
+              if (distance < bestDistance) {
+                bestDistance = distance;
+                bestIndex = index;
+                bestEnd = end;
+              }
+            });
+          });
+        }
+        let line = remaining.splice(bestIndex, 1)[0];
+        if (bestEnd === 0) line = line.slice().reverse();
+        lastTip = line[line.length - 1];
+        ordered.push(line);
+      }
+      let emitted = false;
+      ordered.forEach(function (line) {
+        const samples = [];
+        let run = [];
+        function flush() {
+          if (run.length >= 2) {
+            run.forEach(function (sample) { samples.push(sample); });
+          }
+          run = [];
+        }
+        line.forEach(function (point, index) {
+          if (points.length + samples.length + run.length > 40000) {
+            throw new Error("Point spacing is too fine for this model. Increase point spacing and generate again.");
+          }
+          // Near the silhouette the finite-difference normal loses a raycast
+          // neighbor, so fall back to the contour tangent turned outward:
+          // the side where the surface drops away is the side the tool is on.
+          function outwardFallback() {
+            const prev = line[Math.max(0, index - 1)];
+            const next = line[Math.min(line.length - 1, index + 1)];
+            let tx = next[0] - prev[0];
+            let ty = next[1] - prev[1];
+            const tl = Math.hypot(tx, ty) || 1;
+            tx /= tl;
+            ty /= tl;
+            const first = [-ty, tx, 0];
+            const second = [ty, -tx, 0];
+            const eps = Math.max(spacing * 0.5, 0.5);
+            const highA = mesh.raycast(point[0] + first[0] * eps, point[1] + first[1] * eps);
+            const highB = mesh.raycast(point[0] + second[0] * eps, point[1] + second[1] * eps);
+            const za = highA ? highA.z : -Infinity;
+            const zb = highB ? highB.z : -Infinity;
+            const flat = za <= zb ? first : second;
+            return norm([flat[0], flat[1], 0.25]) || [flat[0], flat[1], 0];
+          }
+          let normal = surfaceNormal(mesh, point[0], point[1], null, spacing * 0.5);
+          if (!normal) normal = outwardFallback();
+          if (!normal) {
+            flush();
+            return;
+          }
+          const sample = { x: point[0], y: point[1], point: [point[0], point[1], level], normal: normal };
+          if (restParams(params)) {
+            const room = applyRest(
+              distanceToStock(sample.point, normal, prepared.stock) - leaveAlong(normal, params),
+              normal,
+              params
+            );
+            if (room == null) {
+              restSkipped += 1;
+              flush();
+              return;
+            }
+          }
+          run.push(sample);
+        });
+        flush();
+        if (samples.length < 2) return;
+        const cuts = cutOrdered(samples, params, radius, retract, gap, false);
+        cuts.points.forEach(function (point) { points.push(point); });
+        emitted = true;
+      });
+      if (emitted) levelCount += 1;
+    });
+
+    if (!points.some(function (point) { return !point.rapid; })) {
+      if (restSkipped > 0) throw new Error("The rest operation already finished these walls. Nothing is left to cut.");
+      throw new Error("No waterline contours. The model has no steep walls at this stepdown.");
+    }
+    const toolpath = finishToolpath("waterline finish", params.toolType || "ball", params, points, 0);
+    toolpath.tcp = false;
+    toolpath.stats.levels = levelCount;
+    // The vertical tool sits on the C singularity by design; C never moves.
+    toolpath.stats.singularities = 0;
+    if (restParams(params)) recordRest(toolpath, params, restSkipped);
+    return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+  }
+
   function triangleSamples(tri, spacing) {
     const ab = Math.hypot(tri.b[0] - tri.a[0], tri.b[1] - tri.a[1], tri.b[2] - tri.a[2]);
     const ac = Math.hypot(tri.c[0] - tri.a[0], tri.c[1] - tri.a[1], tri.c[2] - tri.a[2]);
@@ -681,13 +977,13 @@
 
   function defaultTools() {
     return [
-      { id: "ball6", name: "6 mm ballnose", type: "ball", diameter: 6, flute: 18, stickout: 30, number: 1, cornerRadius: 0, taperAngle: 0, tipDiameter: 6 },
-      { id: "flat10", name: "10 mm flat", type: "flat", diameter: 10, flute: 25, stickout: 40, number: 2, cornerRadius: 0, taperAngle: 0, tipDiameter: 0 },
-      { id: "bull6", name: "6 mm bullnose", type: "bull", diameter: 6, flute: 18, stickout: 30, number: 3, cornerRadius: 1, taperAngle: 0, tipDiameter: 0 },
-      { id: "taper6", name: "6 mm taper", type: "taper", diameter: 6, flute: 20, stickout: 30, number: 4, cornerRadius: 0, taperAngle: 5, tipDiameter: 1 },
-      { id: "taperball6", name: "6 mm tapered ball, 5°", type: "taperball", diameter: 6, flute: 20, stickout: 30, number: 7, cornerRadius: 3, taperAngle: 5, tipDiameter: 6 },
-      { id: "chamfer10", name: "10 mm chamfer", type: "chamfer", diameter: 10, flute: 8, stickout: 25, number: 5, cornerRadius: 0, taperAngle: 45, tipDiameter: 0 },
-      { id: "drill6", name: "6 mm drill", type: "drill", diameter: 6, flute: 30, stickout: 40, number: 6, cornerRadius: 0, taperAngle: 59, tipDiameter: 0 }
+      { id: "ball6", name: "6 mm ballnose", type: "ball", diameter: 6, flute: 18, stickout: 30, number: 1, cornerRadius: 0, taperAngle: 0, tipDiameter: 6, holderDiameter: 12 },
+      { id: "flat10", name: "10 mm flat", type: "flat", diameter: 10, flute: 25, stickout: 40, number: 2, cornerRadius: 0, taperAngle: 0, tipDiameter: 0, holderDiameter: 20 },
+      { id: "bull6", name: "6 mm bullnose", type: "bull", diameter: 6, flute: 18, stickout: 30, number: 3, cornerRadius: 1, taperAngle: 0, tipDiameter: 0, holderDiameter: 12 },
+      { id: "taper6", name: "6 mm taper", type: "taper", diameter: 6, flute: 20, stickout: 30, number: 4, cornerRadius: 0, taperAngle: 5, tipDiameter: 1, holderDiameter: 12 },
+      { id: "taperball6", name: "6 mm tapered ball, 5°", type: "taperball", diameter: 6, flute: 20, stickout: 30, number: 7, cornerRadius: 3, taperAngle: 5, tipDiameter: 6, holderDiameter: 12 },
+      { id: "chamfer10", name: "10 mm chamfer", type: "chamfer", diameter: 10, flute: 8, stickout: 25, number: 5, cornerRadius: 0, taperAngle: 45, tipDiameter: 0, holderDiameter: 20 },
+      { id: "drill6", name: "6 mm drill", type: "drill", diameter: 6, flute: 30, stickout: 40, number: 6, cornerRadius: 0, taperAngle: 59, tipDiameter: 0, holderDiameter: 12 }
     ];
   }
 
@@ -727,7 +1023,7 @@
     return pushCut(points, to.tip, to.axis, previous, to.contact, state);
   }
 
-  function cutOrdered(samples, params, radius, retract, stepover) {
+  function cutOrdered(samples, params, radius, retract, stepover, fiveAxis) {
     const points = [];
     const state = { singularities: 0 };
     let previous = null;
@@ -753,7 +1049,7 @@
       let last = null;
       for (let i = 0; i < segment.length; i += 1) {
         const sample = segment[i];
-        const current = pose(sample.point, sample.normal, feedAt(i), params, radius);
+        const current = pose(sample.point, sample.normal, feedAt(i), params, radius, fiveAxis);
         if (!last) {
           if (lastCut) previous = appendLink(points, lastCut, current, previous, state, params, retract);
           else {
@@ -1052,6 +1348,123 @@
     toolpath.tcp = true;
     toolpath.stats.blocked = found.blocked;
     toolpath.stats.pastTilt = found.pastTilt;
+    toolpath.stats.tiltedPoints = toolpath.points.filter(function (point) {
+      return !point.rapid && point.k < 0.5;
+    }).length;
+    if (restParams(params)) {
+      recordRest(toolpath, params, restSkipped);
+      toolpath.stats.stepdowns = offsets.length;
+    }
+    if (flute != null) {
+      recordFlute(toolpath, params, alongTool);
+      toolpath.stats.stepdowns = offsets.length;
+    }
+    return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+  }
+
+  // Spiral order: rings of constant radius connected by angle, so the cutter
+  // sweeps one continuous curve from the center outward instead of jumping
+  // between parallel rows. `flip` winds back inward for the next shell.
+  function spiralHits(samples, stepover, bounds, flip) {
+    const cx = (bounds.min[0] + bounds.max[0]) / 2;
+    const cy = (bounds.min[1] + bounds.max[1]) / 2;
+    samples.forEach(function (sample) {
+      sample.angle = Math.atan2(sample.y - cy, sample.x - cx);
+      sample.radius = Math.hypot(sample.x - cx, sample.y - cy);
+    });
+    samples.sort(function (a, b) {
+      const left = (a.radius / stepover) * Math.PI * 2 + a.angle;
+      const right = (b.radius / stepover) * Math.PI * 2 + b.angle;
+      return left - right;
+    });
+    if (flip) samples.reverse();
+    const hits = [];
+    samples.forEach(function (sample, index) {
+      if (index > 0) {
+        const previousSample = samples[index - 1];
+        const gap = Math.hypot(
+          sample.x - previousSample.x,
+          sample.y - previousSample.y,
+          sample.point[2] - previousSample.point[2]
+        );
+        if (gap > stepover * 4) hits.push(null);
+      }
+      hits.push(sample);
+    });
+    return hits;
+  }
+
+  function generateSpiral(mesh, params) {
+    if (!mesh || typeof mesh.raycast !== "function") {
+      throw new Error("Load an STL model first.");
+    }
+    const stepover = params.stepover;
+    const spacing = params.pointSpacing;
+    const retract = params.retract;
+    requirePositive(stepover, "Stepover");
+    requirePositive(spacing, "Point spacing");
+    requirePositive(retract, "Retract");
+    requirePositive(params.toolDiameter, "Tool diameter");
+    requirePositive(params.feed, "Feed");
+    requirePositive(params.spindle, "Spindle");
+    const radius = tipRadius(params);
+    const bMin = Number.isFinite(params.bMin) ? params.bMin : 0;
+    const bMax = Number.isFinite(params.bMax) ? params.bMax : 120;
+    const stickout = Number.isFinite(params.stickout) ? params.stickout : 30;
+    if (!(bMax > bMin)) throw new Error("Machine B max must be greater than B min.");
+    requirePositive(stickout, "Tool stickout");
+    const source = mesh;
+    const prepared = prepare(mesh, params);
+    mesh = prepared.mesh;
+
+    const found = collectAccessible(mesh, spacing, stickout, bMin, bMax);
+    found.samples = keepAboveHolder(found.samples, mesh, params);
+    const flute = fluteLength(params);
+    const alongTool = flute == null ? null : axisBite(params, flute);
+    let maxRoom = 0;
+    let restSkipped = 0;
+    const kept = [];
+    found.samples.forEach(function (sample) {
+      if (flute == null && !restParams(params)) {
+        kept.push(sample);
+        return;
+      }
+      const full = distanceToStock(sample.point, sample.normal, prepared.stock) - leaveAlong(sample.normal, params);
+      const room = applyRest(full, sample.normal, params);
+      if (room == null) {
+        restSkipped += 1;
+        return;
+      }
+      sample.room = room;
+      if (room > maxRoom) maxRoom = room;
+      kept.push(sample);
+    });
+    const offsets = finishShells(maxRoom, params, alongTool, flute, toolAlign(params));
+    const points = [];
+    let singularities = 0;
+    offsets.forEach(function (extra, shell) {
+      const layer = [];
+      kept.forEach(function (sample) {
+        if (extra > 0 && sample.room + 1e-6 < extra) return;
+        layer.push(shiftSample(sample, extra, sample.normal));
+      });
+      if (layer.length < 2) return;
+      const cuts = cutOrdered(spiralHits(layer, stepover, mesh.bounds, shell % 2 === 1), params, radius, retract, stepover, true);
+      cuts.points.forEach(function (point) { points.push(point); });
+      singularities += cuts.singularities;
+    });
+
+    if (!points.some(function (point) { return !point.rapid; })) {
+      if (restSkipped > 0) throw new Error("The rest operation already finished this surface. Nothing is left to cut.");
+      throw new Error("No reachable surface. Raise B max or tool stickout so the tool can approach the face.");
+    }
+    const toolpath = finishToolpath("5-axis spiral finish", params.toolType || "ball", params, points, singularities);
+    toolpath.tcp = true;
+    toolpath.stats.blocked = found.blocked;
+    toolpath.stats.pastTilt = found.pastTilt;
+    toolpath.stats.rings = Math.max(1, Math.ceil(
+      Math.hypot(mesh.bounds.max[0] - mesh.bounds.min[0], mesh.bounds.max[1] - mesh.bounds.min[1]) / 2 / stepover
+    ));
     toolpath.stats.tiltedPoints = toolpath.points.filter(function (point) {
       return !point.rapid && point.k < 0.5;
     }).length;
@@ -2061,31 +2474,45 @@
     return len(sub(closest, point)) < 1e-4;
   }
 
-  // True when the cutter body crosses the model. Touching the cutting surface is allowed.
-  // The holder above the flute is not part of this check.
-  // One or two local grid queries and one closest-point test per triangle. Sampling
-  // every edge of every triangle made generation stall on a real STL.
-  function toolGouges(mesh, tip, axis, params) {
-    if (!mesh || typeof mesh.trianglesNear !== "function") return false;
+  // Holder body above the flute, out to the stickout (gauge line). A stickout
+  // no longer than the flute leaves no holder to check.
+  function holderRadiusOf(params) {
+    const holder = Number(params && params.holderDiameter);
+    if (Number.isFinite(holder) && holder > 0) return holder / 2;
+    const diameter = Number(params && params.toolDiameter);
+    return Number.isFinite(diameter) && diameter > 0 ? diameter / 2 : 0;
+  }
+
+  // Which part of the cutter crosses the model: "tip" (ball or end face),
+  // "shank" (flute body), or "holder" (the solid above the flute). Touching
+  // the cutting surface is allowed, so contact only counts past a small margin.
+  // One or two local grid queries and one closest-point test per triangle.
+  // Sampling every edge of every triangle made generation stall on a real STL.
+  function toolContact(mesh, tip, axis, params) {
+    if (!mesh || typeof mesh.trianglesNear !== "function") return null;
     const toolAxis = norm(axis) || [0, 0, 1];
     const radius = Number(params.toolDiameter) / 2;
-    if (!(radius > 0)) return false;
+    if (!(radius > 0)) return null;
     const type = params.toolType || "flat";
     const flute = fluteLength(params) || Math.max(radius * 2, 1);
+    const stickout = Number(params.stickout);
+    const holderTop = Number.isFinite(stickout) && stickout > flute ? stickout : flute;
+    const holderRadius = holderTop > flute ? Math.max(holderRadiusOf(params), radius) : 0;
     const allow = Math.max(0.08, radius * 0.02);
     const tipR = tipRadius(params);
     const ball = type === "ball" || type === "taperball" || type === "bull";
     const ballRadius = type === "bull" ? Math.max(tipR, 0.05) : (type === "taperball" ? radius : (type === "taper" ? Math.max(tipR, 0.05) : radius));
     const ballCenter = ball ? add(tip, scale(toolAxis, ballRadius)) : tip;
+    const reach = Math.max(flute, holderTop);
     const bounds = mesh.bounds;
     if (bounds) {
-      if (toolAxis[2] > 0.98 && tip[2] > bounds.max[2] + allow) return false;
-      const far = add(tip, scale(toolAxis, flute));
-      const pad = radius + allow;
+      if (toolAxis[2] > 0.98 && tip[2] > bounds.max[2] + allow) return null;
+      const far = add(tip, scale(toolAxis, reach));
+      const pad = Math.max(radius, holderRadius) + allow;
       if (Math.max(tip[0], far[0]) + pad < bounds.min[0] || Math.min(tip[0], far[0]) - pad > bounds.max[0] ||
           Math.max(tip[1], far[1]) + pad < bounds.min[1] || Math.min(tip[1], far[1]) - pad > bounds.max[1] ||
           Math.max(tip[2], far[2]) + pad < bounds.min[2] || Math.min(tip[2], far[2]) - pad > bounds.max[2]) {
-        return false;
+        return null;
       }
     }
 
@@ -2107,12 +2534,25 @@
 
     function inShank(place) {
       const limit = limitRadius(place.axial) - allow;
-      if (!(limit > 0)) return false;
+      if (!(limit > 0)) return null;
       const shankStart = ball ? ballRadius + allow : allow;
-      return place.axial > shankStart && place.axial < flute + allow && place.radial < limit;
+      if (place.axial > shankStart && place.axial < flute + allow && place.radial < limit) {
+        return { part: "shank", depth: limit - place.radial };
+      }
+      return null;
     }
 
-    const box = radius + allow + 0.5;
+    function inHolder(place) {
+      if (!(holderRadius > 0)) return null;
+      const limit = holderRadius - allow;
+      if (!(limit > 0)) return null;
+      if (place.axial > flute + allow && place.axial < holderTop + allow && place.radial < limit) {
+        return { part: "holder", depth: limit - place.radial };
+      }
+      return null;
+    }
+
+    const box = Math.max(radius, holderRadius) + allow + 0.5;
     const near = mesh.trianglesNear(
       [tip[0] - box, tip[1] - box, tip[2] - box],
       [tip[0] + box, tip[1] + box, tip[2] + box]
@@ -2125,27 +2565,32 @@
     function hitsTip(tri) {
       if (ball) {
         const closestBall = closestOnTriangle(ballCenter, tri);
-        if (len(sub(closestBall, ballCenter)) < ballRadius - allow) return true;
+        const gap = len(sub(closestBall, ballCenter));
+        if (gap < ballRadius - allow) return { part: "tip", depth: ballRadius - allow - gap };
       }
       const closestTip = closestOnTriangle(tip, tri);
       const place = radialAt(closestTip);
-      if (inShank(place)) return true;
+      const shankHit = inShank(place);
+      if (shankHit) return shankHit;
+      const holderHit = inHolder(place);
+      if (holderHit) return holderHit;
       if (checkDisc && place.radial <= discRadius + allow) {
         const normal = tri.n || norm(cross(sub(tri.b, tri.a), sub(tri.c, tri.a))) || [0, 0, 1];
         const outside = dot(sub(tip, closestTip), normal);
         const cosine = Math.max(-1, Math.min(1, dot(normal, toolAxis)));
         const sine = Math.sqrt(Math.max(0, 1 - cosine * cosine));
-        if (outside < discRadius * sine - allow) return true;
+        if (outside < discRadius * sine - allow) return { part: "tip", depth: discRadius * sine - allow - outside };
       }
-      return false;
+      return null;
     }
 
     for (let t = 0; t < near.length; t += 1) {
-      if (hitsTip(near[t])) return true;
+      const hit = hitsTip(near[t]);
+      if (hit) return hit;
     }
-    if (flute <= box * 2) return false;
+    if (reach <= box * 2) return null;
     const shankFrom = add(tip, scale(toolAxis, box * 2));
-    const shankTo = add(tip, scale(toolAxis, flute));
+    const shankTo = add(tip, scale(toolAxis, reach));
     const upper = mesh.trianglesNear(
       [
         Math.min(shankFrom[0], shankTo[0]) - box,
@@ -2158,20 +2603,31 @@
         Math.max(shankFrom[2], shankTo[2]) + box
       ]
     );
-    const shankPoint = add(tip, scale(toolAxis, flute * 0.5));
+    const shankPoint = add(tip, scale(toolAxis, (box * 2 + reach) * 0.5));
     for (let t = 0; t < upper.length; t += 1) {
       const tri = upper[t];
-      if (inShank(radialAt(tri.a)) || inShank(radialAt(tri.b)) || inShank(radialAt(tri.c))) return true;
-      if (inShank(radialAt(closestOnTriangle(shankPoint, tri)))) return true;
+      const checks = [radialAt(tri.a), radialAt(tri.b), radialAt(tri.c), radialAt(closestOnTriangle(shankPoint, tri))];
+      for (let c = 0; c < checks.length; c += 1) {
+        const hit = inShank(checks[c]) || inHolder(checks[c]);
+        if (hit) return hit;
+      }
     }
-    return false;
+    return null;
+  }
+
+  // True when any part of the cutter, holder included, crosses the model.
+  function toolGouges(mesh, tip, axis, params) {
+    return toolContact(mesh, tip, axis, params) != null;
   }
 
   function pushOffModel(mesh, tip, axis, params) {
     const toolAxis = norm(axis) || [0, 0, 1];
-    if (!toolGouges(mesh, tip, toolAxis, params)) return 0;
+    const firstHit = toolContact(mesh, tip, toolAxis, params);
+    if (!firstHit) return 0;
     const flute = fluteLength(params) || Number(params.toolDiameter) || 8;
-    const limit = Math.max(Number(params.retract) || 0, Number(params.clearance) || 0, flute, 8);
+    const stickout = Number(params.stickout);
+    const limit = Math.max(Number(params.retract) || 0, Number(params.clearance) || 0, flute,
+      Number.isFinite(stickout) ? stickout : 0, 8);
     if (toolGouges(mesh, add(tip, scale(toolAxis, limit)), toolAxis, params)) return null;
     let low = 0;
     let high = limit;
@@ -2191,10 +2647,13 @@
       flute: (params && params.flute) || (toolpath.tool && toolpath.tool.flute) || 0,
       taperAngle: (params && params.taperAngle) || (toolpath.tool && toolpath.tool.taperAngle) || 0,
       cornerRadius: params && params.cornerRadius,
-      tipDiameter: params && params.tipDiameter
+      tipDiameter: params && params.tipDiameter,
+      holderDiameter: params && params.holderDiameter,
+      stickout: params && params.stickout
     });
     let moved = 0;
     let dropped = 0;
+    const partsHit = { tip: 0, shank: 0, holder: 0 };
     const kept = [];
     toolpath.points.forEach(function (point) {
       if (point.checked) {
@@ -2203,32 +2662,51 @@
       }
       const axis = norm([point.i || 0, point.j || 0, point.k == null ? 1 : point.k]) || [0, 0, 1];
       const tip = [point.x, point.y, point.z];
+      const hit = toolContact(mesh, tip, axis, toolParams);
       const push = pushOffModel(mesh, tip, axis, toolParams);
       if (push == null) {
         dropped += 1;
+        if (hit) partsHit[hit.part] += 1;
         return;
       }
       if (push > 0.05) {
         moved += 1;
-        kept.push(Object.assign({}, point, {
+        if (hit) partsHit[hit.part] += 1;
+        const lifted = Object.assign({}, point, {
           x: tip[0] + axis[0] * push,
           y: tip[1] + axis[1] * push,
-          z: tip[2] + axis[2] * push
-        }));
+          z: tip[2] + axis[2] * push,
+          adjusted: push
+        });
+        if (hit) lifted.hitPart = hit.part;
+        kept.push(lifted);
         return;
       }
       kept.push(point);
     });
     const guarded = [];
+    let relinked = 0;
+    function poseAt(point) {
+      return {
+        axis: norm([point.i || 0, point.j || 0, point.k == null ? 1 : point.k]) || [0, 0, 1],
+        tip: [point.x, point.y, point.z]
+      };
+    }
     kept.forEach(function (point) {
       const previous = guarded[guarded.length - 1];
-      if (!previous || point.rapid || previous.rapid || (point.checked && previous.checked)) {
+      const bothChecked = point.checked && previous && previous.checked;
+      if (!previous || bothChecked) {
         guarded.push(point);
         return;
       }
       const length = Math.hypot(point.x - previous.x, point.y - previous.y, point.z - previous.z);
-      const steps = Math.min(8, Math.max(1, Math.ceil(length / Math.max(Number(toolParams.toolDiameter) || 1, 1))));
-      let hits = false;
+      const swing = Math.hypot(point.b - previous.b, point.c - previous.c);
+      if (point.rapid && previous.rapid && swing < 1e-6 && length < 1e-6) {
+        guarded.push(point);
+        return;
+      }
+      const steps = Math.min(10, Math.max(1, Math.ceil(Math.max(length / Math.max(Number(toolParams.toolDiameter) || 1, 1), swing / 8))));
+      let hits = null;
       for (let step = 1; step < steps; step += 1) {
         const mix = step / steps;
         const tip = [
@@ -2241,8 +2719,9 @@
           previous.j + (point.j - previous.j) * mix,
           previous.k + (point.k - previous.k) * mix
         ]) || [0, 0, 1];
-        if (toolGouges(mesh, tip, axis, toolParams)) {
-          hits = true;
+        const contact = toolContact(mesh, tip, axis, toolParams);
+        if (contact) {
+          hits = contact;
           break;
         }
       }
@@ -2250,33 +2729,35 @@
         guarded.push(point);
         return;
       }
-      const fromAxis = norm([previous.i || 0, previous.j || 0, previous.k == null ? 1 : previous.k]) || [0, 0, 1];
-      const toAxis = norm([point.i || 0, point.j || 0, point.k == null ? 1 : point.k]) || [0, 0, 1];
+      partsHit[hits.part] += 1;
+      const from = poseAt(previous);
+      const to = poseAt(point);
       let lift = Math.max(Number(toolParams.retract) || 0, Number(toolParams.clearance) || 0, 8);
       const stock = toolpath.stock;
-      if (stock && stock.max && fromAxis[2] > 0.2 && toAxis[2] > 0.2) {
+      if (stock && stock.max && from.axis[2] > 0.2 && to.axis[2] > 0.2) {
         const safeZ = stock.max[2] + Math.max(Number(toolParams.clearance) || 0, 1);
-        lift = Math.max(lift, (safeZ - previous.z) / fromAxis[2], (safeZ - point.z) / toAxis[2], 0);
+        lift = Math.max(lift, (safeZ - previous.z) / from.axis[2], (safeZ - point.z) / to.axis[2], 0);
       } else {
         const height = stock && stock.max ? stock.max[2] - stock.min[2] : 0;
         lift = Math.max(lift, height, Number(toolParams.flute) || 0);
       }
       guarded.push({
-        x: previous.x + fromAxis[0] * lift,
-        y: previous.y + fromAxis[1] * lift,
-        z: previous.z + fromAxis[2] * lift,
-        i: fromAxis[0], j: fromAxis[1], k: fromAxis[2],
+        x: previous.x + from.axis[0] * lift,
+        y: previous.y + from.axis[1] * lift,
+        z: previous.z + from.axis[2] * lift,
+        i: from.axis[0], j: from.axis[1], k: from.axis[2],
         b: previous.b, c: previous.c, rapid: true
       });
       guarded.push({
-        x: point.x + toAxis[0] * lift,
-        y: point.y + toAxis[1] * lift,
-        z: point.z + toAxis[2] * lift,
-        i: toAxis[0], j: toAxis[1], k: toAxis[2],
+        x: point.x + to.axis[0] * lift,
+        y: point.y + to.axis[1] * lift,
+        z: point.z + to.axis[2] * lift,
+        i: to.axis[0], j: to.axis[1], k: to.axis[2],
         b: point.b, c: point.c, rapid: true
       });
       guarded.push(point);
       moved += 1;
+      relinked += 1;
     });
     if (!guarded.some(function (point) { return !point.rapid; })) {
       throw new Error("The tool cannot reach this surface without going through the model.");
@@ -2289,6 +2770,14 @@
       toolpath.stats.rapids = guarded.length - cuts.length;
       toolpath.stats.length = pathLength(guarded);
       toolpath.stats.gougesAvoided = (toolpath.stats.gougesAvoided || 0) + moved + dropped;
+      toolpath.stats.adjusted = (toolpath.stats.adjusted || 0) + moved;
+      toolpath.stats.dropped = (toolpath.stats.dropped || 0) + dropped;
+      toolpath.stats.relinked = (toolpath.stats.relinked || 0) + relinked;
+      toolpath.stats.collisions = {
+        tip: (toolpath.stats.collisions && toolpath.stats.collisions.tip || 0) + partsHit.tip,
+        shank: (toolpath.stats.collisions && toolpath.stats.collisions.shank || 0) + partsHit.shank,
+        holder: (toolpath.stats.collisions && toolpath.stats.collisions.holder || 0) + partsHit.holder
+      };
     }
     return toolpath;
   }
@@ -2778,10 +3267,14 @@
     defaultMachines: defaultMachines,
     generateSurface: generateSurface,
     generateSimultaneous: generateSimultaneous,
+    generateSpiral: generateSpiral,
+    generateWaterline: generateWaterline,
     generateSimultaneousRough: generateSimultaneousRough,
     generateIndexed: generateIndexed,
     generateRough: generateRough,
     avoidModel: avoidModel,
+    toolContact: toolContact,
+    toolGouges: toolGouges,
     toGcode: toGcode,
     combinePrograms: combinePrograms,
     makeStockGrid: makeStockGrid,

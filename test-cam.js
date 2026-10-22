@@ -1144,5 +1144,90 @@ const across = cam.avoidModel(guardBox, {
 assert.ok(across.points.some(function (point) { return point.rapid; }), "a feed through the solid should retract");
 assert.ok(across.stats.gougesAvoided > 0);
 
+// Holder collision: a wide holder above a short flute clips the wall even
+// when tip and flutes are clear of it.
+const holderParams = { toolType: "flat", toolDiameter: 6, flute: 4, stickout: 20, holderDiameter: 20 };
+const holderHit = cam.toolContact(guardBox, [4, 5, 5], [0, 0, 1], holderParams);
+assert.ok(holderHit && holderHit.part === "holder", "wide holder beside the wall should report holder, got " + JSON.stringify(holderHit));
+assert.ok(cam.toolGouges(guardBox, [4, 5, 5], [0, 0, 1], holderParams), "toolGouges should agree with toolContact");
+const slimHolder = cam.toolContact(guardBox, [4, 5, 5], [0, 0, 1], Object.assign({}, holderParams, { holderDiameter: 12 }));
+assert.strictEqual(slimHolder, null, "a slim holder at the same pose should be clear");
+const shankHit = cam.toolContact(guardBox, [15, 5, 5], [0, 0, 1], { toolType: "flat", toolDiameter: 6, flute: 20, stickout: 30, holderDiameter: 12 });
+assert.ok(shankHit && shankHit.part === "shank", "flute under the box top should report shank, got " + JSON.stringify(shankHit));
+assert.ok(holderHit.depth > 0, "reported contact should carry a penetration depth");
+
+// avoidModel marks lifted points so the viewer can highlight them.
+assert.ok(throughBall.stats.adjusted > 0, "lifted points should be counted in stats.adjusted");
+assert.ok(throughBall.points.some(function (point) { return point.adjusted > 0; }), "lifted points should carry point.adjusted");
+assert.ok(throughBall.stats.collisions && throughBall.stats.collisions.shank > 0, "collisions should be counted per cutter part");
+
+// Spiral finish: one continuous curve around the flat plate.
+const spiral = cam.generateSpiral(flat, {
+  toolDiameter: 6,
+  stepover: 8,
+  pointSpacing: 4,
+  leadDeg: 15,
+  tiltDeg: 0,
+  retract: 5,
+  feed: 1000,
+  spindle: 8000,
+  modelName: "flat.stl"
+});
+assert.ok(spiral.points.some(function (point) { return !point.rapid; }), "spiral should cut");
+assert.ok(spiral.tcp, "spiral should post in TCP mode");
+assert.ok(spiral.stats.rings >= 1, "spiral should report rings");
+spiral.points.filter(function (point) { return !point.rapid; }).forEach(function (point) {
+  nearly(point.b, 15, 0.2);
+});
+const spiralC = spiral.points.filter(function (point) { return !point.rapid; }).map(function (point) { return point.c; });
+const spiralSpan = Math.max.apply(null, spiralC) - Math.min.apply(null, spiralC);
+assert.ok(spiralSpan > 180, "spiral should wind through C, span " + spiralSpan);
+const spiralGcode = cam.toGcode(spiral);
+assert.ok(spiralGcode.indexOf("5-axis spiral finish") > 0);
+assert.ok(spiralGcode.indexOf("G43.4 H1") > 0);
+assert.ok(!/NaN|Infinity/.test(spiralGcode));
+
+// Waterline: constant-Z rings down the box walls with the tool vertical.
+const water = cam.generateWaterline(guardBox, {
+  toolType: "ball",
+  toolDiameter: 6,
+  stepdown: 3,
+  pointSpacing: 2,
+  retract: 5,
+  feed: 1000,
+  spindle: 8000,
+  stockWidth: 30,
+  stockDepth: 30,
+  stockHeight: 10,
+  stockBelow: 0,
+  modelName: "guard.stl"
+});
+const waterCuts = water.points.filter(function (point) { return !point.rapid; });
+assert.ok(waterCuts.length > 8, "waterline should cut several ring points, got " + waterCuts.length);
+waterCuts.forEach(function (point) {
+  nearly(point.b, 0, 1e-6);
+  nearly(point.c, 0, 1e-6);
+});
+const waterContacts = water.points.filter(function (point) { return point.contact; }).map(function (point) { return point.contact; });
+const waterWidth = Math.max.apply(null, waterContacts.map(function (p) { return p[0]; })) - Math.min.apply(null, waterContacts.map(function (p) { return p[0]; }));
+const waterDepth = Math.max.apply(null, waterContacts.map(function (p) { return p[1]; })) - Math.min.apply(null, waterContacts.map(function (p) { return p[1]; }));
+nearly(waterWidth, 10, 1.5, "contour should span the wall width");
+nearly(waterDepth, 10, 1.5, "contour should span the wall depth");
+assert.ok(water.stats.levels >= 2, "waterline should step down several levels, got " + water.stats.levels);
+const waterGcode = cam.toGcode(water);
+assert.ok(waterGcode.indexOf("waterline finish") > 0);
+assert.ok(waterGcode.indexOf("G43 H") > 0, "3-axis waterline should post without TCP");
+assert.ok(!/NaN|Infinity/.test(waterGcode));
+
+// Mesh round trip through flat typed arrays, the worker transfer format.
+const packed = stl.meshArrays(plane);
+const unpacked = stl.buildMeshFromArrays(packed);
+assert.strictEqual(unpacked.triangles.length, plane.triangles.length);
+nearly(unpacked.raycast(5, 5).z, plane.raycast(5, 5).z, 1e-9);
+assert.strictEqual(
+  cam.toolGouges(unpacked, [4, 5, 5], [0, 0, 1], holderParams),
+  cam.toolGouges(plane, [4, 5, 5], [0, 0, 1], holderParams)
+);
+
 console.log("ok");
 console.log(JSON.stringify(path.stats));

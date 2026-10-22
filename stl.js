@@ -492,10 +492,52 @@
     return buildMesh(triangles);
   }
 
+  // Flat typed arrays for moving a mesh between the page and a worker.
+  // Structured clone of one object per triangle is slow on real STLs.
+  function meshArrays(mesh) {
+    const count = mesh.triangles.length;
+    const positions = new Float64Array(count * 9);
+    const normals = new Float64Array(count * 9);
+    for (let i = 0; i < count; i += 1) {
+      const tri = mesh.triangles[i];
+      const at = i * 9;
+      positions[at] = tri.a[0]; positions[at + 1] = tri.a[1]; positions[at + 2] = tri.a[2];
+      positions[at + 3] = tri.b[0]; positions[at + 4] = tri.b[1]; positions[at + 5] = tri.b[2];
+      positions[at + 6] = tri.c[0]; positions[at + 7] = tri.c[1]; positions[at + 8] = tri.c[2];
+      for (let k = 0; k < 3; k += 1) {
+        normals[at + k * 3] = tri.n ? tri.n[0] : 0;
+        normals[at + k * 3 + 1] = tri.n ? tri.n[1] : 0;
+        normals[at + k * 3 + 2] = tri.n ? tri.n[2] : 1;
+      }
+    }
+    return { count: count, positions: positions, normals: normals, cell: mesh.cell || 0 };
+  }
+
+  function buildMeshFromArrays(arrays) {
+    const count = arrays.count;
+    const positions = arrays.positions;
+    const normals = arrays.normals;
+    const triangles = [];
+    for (let i = 0; i < count; i += 1) {
+      const at = i * 9;
+      const face = triangle(
+        [positions[at], positions[at + 1], positions[at + 2]],
+        [positions[at + 3], positions[at + 4], positions[at + 5]],
+        [positions[at + 6], positions[at + 7], positions[at + 8]]
+      );
+      const n = [normals[at], normals[at + 1], normals[at + 2]];
+      if (Math.hypot(n[0], n[1], n[2]) > 1e-8) face.n = norm(n);
+      triangles.push(face);
+    }
+    return buildMesh(triangles, arrays.cell > 0 ? arrays.cell : 0);
+  }
+
   const api = {
     add: add,
     triangle: triangle,
     buildMesh: buildMesh,
+    meshArrays: meshArrays,
+    buildMeshFromArrays: buildMeshFromArrays,
     parseSTL: parseSTL,
     translate: translate,
     transformMesh: transformMesh,
