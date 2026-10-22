@@ -1,0 +1,2800 @@
+"use strict";
+
+// Independent 5-axis CAM core. BC trunnion, TCP mode:
+// spindle is machine +Z; B rotates about Y, C about Z.
+// i = sin(B) * cos(C), j = sin(B) * sin(C), k = cos(B)
+// Programmed XYZ is the tool tip in the workpiece. Linear axes are X, Y, Z.
+
+(function (root) {
+  function add(a, b) {
+    return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  }
+
+  function sub(a, b) {
+    return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  }
+
+  function scale(a, s) {
+    return [a[0] * s, a[1] * s, a[2] * s];
+  }
+
+  function dot(a, b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  }
+
+  function cross(a, b) {
+    return [
+      a[1] * b[2] - a[2] * b[1],
+      a[2] * b[0] - a[0] * b[2],
+      a[0] * b[1] - a[1] * b[0]
+    ];
+  }
+
+  function len(a) {
+    return Math.hypot(a[0], a[1], a[2]);
+  }
+
+  function norm(a) {
+    const l = len(a);
+    if (l < 1e-12) {
+      return null;
+    }
+    return scale(a, 1 / l);
+  }
+
+  function deg(rad) {
+    return (rad * 180) / Math.PI;
+  }
+
+  function rad(degrees) {
+    return (degrees * Math.PI) / 180;
+  }
+
+  function unwrap(previous, next) {
+    if (previous == null || !Number.isFinite(previous)) {
+      return next;
+    }
+    let delta = next - previous;
+    while (delta > 180) delta -= 360;
+    while (delta < -180) delta += 360;
+    return previous + delta;
+  }
+
+  function forwardBC(bDeg, cDeg) {
+    const b = rad(bDeg);
+    const c = rad(cDeg);
+    return norm([
+      Math.sin(b) * Math.cos(c),
+      Math.sin(b) * Math.sin(c),
+      Math.cos(b)
+    ]);
+  }
+
+  // Workpiece point swung about the trunnion center. `pivot` is that center
+  // in work coordinates at B0 C0. A zero pivot spins about the work origin.
+  function pivotPoint(point, pivot, bDeg, cDeg) {
+    const center = [
+      Number(pivot && pivot[0]) || 0,
+      Number(pivot && pivot[1]) || 0,
+      Number(pivot && pivot[2]) || 0
+    ];
+    const relative = [point[0] - center[0], point[1] - center[1], point[2] - center[2]];
+    const spun = tablePoint(relative, bDeg, cDeg);
+    return [spun[0] + center[0], spun[1] + center[1], spun[2] + center[2]];
+  }
+
+  // Table trunnion: the tool stays on machine +Z. B about Y and C about Z
+  // spin the workpiece about the build-plate origin.
+  function tablePoint(point, bDeg, cDeg) {
+    const c = rad(-(cDeg || 0));
+    const b = rad(-(bDeg || 0));
+    const cc = Math.cos(c);
+    const sc = Math.sin(c);
+    const cb = Math.cos(b);
+    const sb = Math.sin(b);
+    const x1 = cc * point[0] - sc * point[1];
+    const y1 = sc * point[0] + cc * point[1];
+    const z1 = point[2];
+    return [cb * x1 + sb * z1, y1, -sb * x1 + cb * z1];
+  }
+
+  function linkChoice(distance, params) {
+    const stay = params && params.stayDown === true;
+    const link = params && params.linking === true;
+    if (!stay && !link) return "retract";
+    const reach = Number(params.linkDistance);
+    if (!(reach > 0) || distance > reach + 1e-6) return "retract";
+    return stay ? "stay" : "link";
+  }
+
+  function linkLift(params) {
+    const height = Number(params.linkHeight);
+    return Number.isFinite(height) && height > 0 ? height : 1;
+  }
+
+  function solveBC(axis, previous) {
+    const d = norm(axis);
+    if (!d) {
+      throw new Error("Tool axis must be a non-zero vector.");
+    }
+    const horiz = Math.hypot(d[0], d[1]);
+    const b = deg(Math.atan2(horiz, d[2]));
+    let c;
+    if (horiz < 1e-8) {
+      c = previous && Number.isFinite(previous.c) ? previous.c : 0;
+    } else {
+      c = deg(Math.atan2(d[1], d[0]));
+    }
+    const unwrapped = {
+      b: unwrap(previous ? previous.b : null, b),
+      c: unwrap(previous ? previous.c : null, c)
+    };
+    return { axis: d, b: unwrapped.b, c: unwrapped.c, singular: horiz < 1e-8 };
+  }
+
+  function requirePositive(value, name) {
+    if (!Number.isFinite(value) || value <= 0) {
+      throw new Error(name + " must be a positive number.");
+    }
+  }
+
+  function requireNonNegative(value, name) {
+    if (!Number.isFinite(value) || value < 0) {
+      throw new Error(name + " must be zero or a positive number.");
+    }
+  }
+
+  function stlApi() {
+    if (typeof require === "function") {
+      return require("./stl.js");
+    }
+    return root.CamSTL;
+  }
+
+  function describeSetup(mesh, params) {
+    if (!mesh || !mesh.bounds) {
+      throw new Error("Load an STL model first.");
+    }
+    const bounds = mesh.bounds;
+    const radialLeave = Number.isFinite(params.radialLeave) ? params.radialLeave : 0;
+    const axialLeave = Number.isFinite(params.axialLeave) ? params.axialLeave : 0;
+    requireNonNegative(radialLeave, "Radial stock to leave");
+    requireNonNegative(axialLeave, "Axial stock to leave");
+    let stockMin;
+    let stockMax;
+    let stockShape = "square";
+    let stockDiameter = null;
+    const below = Number.isFinite(params.stockBelow) ? params.stockBelow : 0;
+    const centerX = (bounds.min[0] + bounds.max[0]) / 2;
+    const centerY = (bounds.min[1] + bounds.max[1]) / 2;
+    if (params.stockShape === "round") {
+      requirePositive(params.stockDiameter, "Stock diameter");
+      requirePositive(params.stockHeight, "Stock length");
+      requireNonNegative(below, "Stock below the model");
+      stockShape = "round";
+      stockDiameter = params.stockDiameter;
+      const radius = params.stockDiameter / 2;
+      const halfX = (bounds.max[0] - bounds.min[0]) / 2;
+      const halfY = (bounds.max[1] - bounds.min[1]) / 2;
+      if (Math.hypot(halfX, halfY) > radius + 1e-4) {
+        throw new Error("Round stock does not cover the model. Increase the diameter.");
+      }
+      stockMin = [centerX - radius, centerY - radius, bounds.min[2] - below];
+      stockMax = [centerX + radius, centerY + radius, stockMin[2] + params.stockHeight];
+    } else if (Number.isFinite(params.stockWidth) && Number.isFinite(params.stockDepth) && Number.isFinite(params.stockHeight)) {
+      requirePositive(params.stockWidth, "Stock X");
+      requirePositive(params.stockDepth, "Stock Y");
+      requirePositive(params.stockHeight, "Stock Z");
+      requireNonNegative(below, "Stock below the model");
+      stockMin = [centerX - params.stockWidth / 2, centerY - params.stockDepth / 2, bounds.min[2] - below];
+      stockMax = [stockMin[0] + params.stockWidth, stockMin[1] + params.stockDepth, stockMin[2] + params.stockHeight];
+      if (stockMin[0] > bounds.min[0] + 1e-4 || stockMax[0] < bounds.max[0] - 1e-4 ||
+          stockMin[1] > bounds.min[1] + 1e-4 || stockMax[1] < bounds.max[1] - 1e-4) {
+        throw new Error("Square stock does not cover the model. Increase stock X or stock Y.");
+      }
+    } else {
+      stockMin = bounds.min.slice();
+      stockMax = bounds.max.slice();
+    }
+    if (stockMax[2] < bounds.max[2] - 1e-4) {
+      throw new Error("Stock length does not cover the model. Increase the stock height or reduce the stock below the model.");
+    }
+    let origin;
+    if (params.origin === "stock-min") {
+      origin = stockMin.slice();
+    } else if (params.origin === "stock-top-center") {
+      origin = [(stockMin[0] + stockMax[0]) / 2, (stockMin[1] + stockMax[1]) / 2, stockMax[2]];
+    } else if (params.origin === "stock-center-bottom") {
+      origin = [(stockMin[0] + stockMax[0]) / 2, (stockMin[1] + stockMax[1]) / 2, stockMin[2]];
+    } else if (params.origin === "model-top-center") {
+      origin = [(bounds.min[0] + bounds.max[0]) / 2, (bounds.min[1] + bounds.max[1]) / 2, bounds.max[2]];
+    } else if (params.origin === "model-center-bottom") {
+      origin = [centerX, centerY, bounds.min[2]];
+    } else {
+      origin = bounds.min.slice();
+    }
+    function shift(point) {
+      return [point[0] - origin[0], point[1] - origin[1], point[2] - origin[2]];
+    }
+    return {
+      origin: origin,
+      radialLeave: radialLeave,
+      axialLeave: axialLeave,
+      stock: {
+        min: shift(stockMin),
+        max: shift(stockMax),
+        shape: stockShape,
+        diameter: stockDiameter
+      },
+      model: { min: shift(bounds.min), max: shift(bounds.max) }
+    };
+  }
+
+  function prepare(mesh, params) {
+    const setup = describeSetup(mesh, params);
+    return {
+      mesh: stlApi().translate(mesh, [-setup.origin[0], -setup.origin[1], -setup.origin[2]]),
+      stock: setup.stock,
+      model: setup.model,
+      origin: setup.origin,
+      radialLeave: setup.radialLeave,
+      axialLeave: setup.axialLeave
+    };
+  }
+
+  function driveContact(point, normal, params) {
+    const radial = Number.isFinite(params.radialLeave) ? params.radialLeave : 0;
+    const axial = Number.isFinite(params.axialLeave) ? params.axialLeave : 0;
+    return [
+      point[0] + normal[0] * radial,
+      point[1] + normal[1] * radial,
+      point[2] + axial
+    ];
+  }
+
+  // Z is up, matching the machine. Yaw spins around Z. Pitch 0 looks across
+  // the table from the -Y side; positive pitch looks down toward a top view.
+  function viewAxes(yaw, pitch) {
+    const cy = Math.cos(yaw);
+    const sy = Math.sin(yaw);
+    const cp = Math.cos(pitch);
+    const sp = Math.sin(pitch);
+    return {
+      right: [cy, sy, 0],
+      up: [-sy * sp, cy * sp, cp],
+      forward: [-sy * cp, cy * cp, -sp]
+    };
+  }
+
+  function panTarget(target, yaw, pitch, dx, dy, zoom) {
+    const axes = viewAxes(yaw, pitch);
+    const scale = 1 / zoom;
+    return [
+      target[0] - (axes.right[0] * dx - axes.up[0] * dy) * scale,
+      target[1] - (axes.right[1] * dx - axes.up[1] * dy) * scale,
+      target[2] - (axes.right[2] * dx - axes.up[2] * dy) * scale
+    ];
+  }
+
+  function projectView(point, camera) {
+    const shifted = [
+      point[0] - camera.target[0],
+      point[1] - camera.target[1],
+      point[2] - camera.target[2]
+    ];
+    const axes = viewAxes(camera.yaw, camera.pitch);
+    let x = 0;
+    let y = 0;
+    for (let axis = 0; axis < 3; axis += 1) {
+      x += shifted[axis] * axes.right[axis];
+      y += shifted[axis] * axes.up[axis];
+    }
+    return [
+      camera.width / 2 + x * camera.zoom,
+      camera.height / 2 - y * camera.zoom
+    ];
+  }
+
+  function pushRetract(points, tip, axis, retract, previous) {
+    const solved = solveBC(axis, previous);
+    const up = add(tip, scale(solved.axis, retract));
+    points.push({
+      x: up[0], y: up[1], z: up[2],
+      i: solved.axis[0], j: solved.axis[1], k: solved.axis[2],
+      b: solved.b, c: solved.c, rapid: true
+    });
+    return solved;
+  }
+
+  function toolAxis(normal, feed, leadDeg, tiltDeg, fiveAxis) {
+    const up = norm(normal) || [0, 0, 1];
+    if (!fiveAxis) return [0, 0, 1];
+    const lead = rad(leadDeg || 0);
+    const tilt = rad(tiltDeg || 0);
+    const tangent = norm(sub(feed, scale(up, dot(feed, up)))) || norm(cross(up, [0, 1, 0])) || [1, 0, 0];
+    const side = norm(cross(up, tangent)) || [0, 1, 0];
+    return norm(add(
+      add(scale(up, Math.cos(lead) * Math.cos(tilt)), scale(tangent, Math.sin(lead))),
+      scale(side, Math.sin(tilt))
+    ));
+  }
+
+  function surfaceNormal(mesh, x, y, fallback, delta) {
+    const east = mesh.raycast(x + delta, y);
+    const west = mesh.raycast(x - delta, y);
+    const north = mesh.raycast(x, y + delta);
+    const south = mesh.raycast(x, y - delta);
+    if (!east || !west || !north || !south) return fallback;
+    const slopeX = (east.z - west.z) / (2 * delta);
+    const slopeY = (north.z - south.z) / (2 * delta);
+    const graded = norm([-slopeX, -slopeY, 1]);
+    if (!graded || graded[2] <= 0) return fallback;
+    return graded;
+  }
+
+  function pose(sample, normal, feed, params, radius) {
+    const contact = driveContact(sample, normal, params);
+    const axis = toolAxis(normal, feed, params.leadDeg, params.tiltDeg, true);
+    const center = add(contact, scale(normal, radius));
+    return { tip: sub(center, scale(axis, radius)), axis: axis, contact: contact };
+  }
+
+  function pushCut(points, tip, axis, previous, contact, state) {
+    const solved = solveBC(axis, previous);
+    if (solved.singular) state.singularities += 1;
+    points.push({
+      x: tip[0], y: tip[1], z: tip[2],
+      i: solved.axis[0], j: solved.axis[1], k: solved.axis[2],
+      b: solved.b, c: solved.c, rapid: false,
+      contact: contact
+    });
+    return solved;
+  }
+
+  function emitMove(points, from, to, previous, state) {
+    const start = solveBC(from.axis, previous);
+    const end = solveBC(to.axis, start);
+    const steps = Math.min(36, Math.max(1, Math.ceil(Math.max(Math.abs(end.b - start.b), Math.abs(end.c - start.c)) / 5)));
+    for (let step = 1; step <= steps; step += 1) {
+      const t = step / steps;
+      previous = pushCut(
+        points,
+        [
+          from.tip[0] + (to.tip[0] - from.tip[0]) * t,
+          from.tip[1] + (to.tip[1] - from.tip[1]) * t,
+          from.tip[2] + (to.tip[2] - from.tip[2]) * t
+        ],
+        forwardBC(start.b + (end.b - start.b) * t, start.c + (end.c - start.c) * t),
+        previous,
+        [
+          from.contact[0] + (to.contact[0] - from.contact[0]) * t,
+          from.contact[1] + (to.contact[1] - from.contact[1]) * t,
+          from.contact[2] + (to.contact[2] - from.contact[2]) * t
+        ],
+        state
+      );
+    }
+    return previous;
+  }
+
+  function generateSurface(mesh, params) {
+    if (!mesh || typeof mesh.raycast !== "function") {
+      throw new Error("Load an STL model first.");
+    }
+    const stepover = params.stepover;
+    const spacing = params.pointSpacing;
+    const retract = params.retract;
+    const radius = params.toolDiameter / 2;
+    const fiveAxis = params.mode !== "3axis";
+    requirePositive(stepover, "Stepover");
+    requirePositive(spacing, "Point spacing");
+    requirePositive(retract, "Retract");
+    requirePositive(params.toolDiameter, "Tool diameter");
+    requirePositive(params.feed, "Feed");
+    requirePositive(params.spindle, "Spindle");
+    const source = mesh;
+    const prepared = prepare(mesh, params);
+    mesh = prepared.mesh;
+
+    const min = mesh.bounds.min;
+    const max = mesh.bounds.max;
+    const xCount = Math.max(2, Math.floor((max[0] - min[0]) / spacing) + 1);
+    const yCount = Math.max(1, Math.floor((max[1] - min[1]) / stepover) + 1);
+    const points = [];
+    let previous = null;
+    let lastCut = null;
+    let singularities = 0;
+    let skippedSteep = 0;
+    let restSkipped = 0;
+    const rows = [];
+    let maxRoom = 0;
+
+    for (let row = 0; row < yCount; row += 1) {
+      const y = min[1] + (yCount === 1 ? 0 : (row / (yCount - 1)) * (max[1] - min[1]));
+      const forward = row % 2 === 0;
+      const hits = [];
+      for (let col = 0; col < xCount; col += 1) {
+        const index = forward ? col : xCount - 1 - col;
+        const x = min[0] + (xCount === 1 ? 0 : (index / (xCount - 1)) * (max[0] - min[0]));
+        const hit = mesh.raycast(x, y);
+        if (!hit) continue;
+        if (hit.normal[2] < 0.2) {
+          skippedSteep += 1;
+          hits.push(null);
+          continue;
+        }
+        const sample = { x: x, y: y, point: hit.point, normal: hit.normal };
+        let room;
+        if (!fiveAxis) {
+          const contact = driveContact(hit.point, hit.normal, params);
+          const center = add(contact, scale(hit.normal, radius));
+          room = prepared.stock.max[2] - (center[2] - radius);
+        } else {
+          room = distanceToStock(hit.point, hit.normal, prepared.stock) - leaveAlong(hit.normal, params);
+        }
+        room = applyRest(room, hit.normal, params);
+        if (room == null) {
+          restSkipped += 1;
+          hits.push(null);
+          continue;
+        }
+        sample.room = room;
+        if (sample.room > maxRoom) maxRoom = sample.room;
+        hits.push(sample);
+      }
+      rows.push({ forward: forward, hits: hits });
+    }
+
+    const flute = fluteLength(params);
+    const alongTool = flute == null ? null : axisBite(params, flute);
+    const offsets = finishShells(maxRoom, params, alongTool, flute, fiveAxis ? toolAlign(params) : 1);
+
+    offsets.forEach(function (extra) {
+      rows.forEach(function (row) {
+        const forward = row.forward;
+        const hits = [];
+        row.hits.forEach(function (hit) {
+          if (!hit) {
+            hits.push(null);
+            return;
+          }
+          if (extra > 0 && hit.room + 1e-6 < extra) {
+            hits.push(null);
+            return;
+          }
+          if (!(extra > 0)) {
+            hits.push(hit);
+            return;
+          }
+          const point = fiveAxis
+            ? add(hit.point, scale(hit.normal, extra))
+            : [hit.point[0], hit.point[1], hit.point[2] + extra];
+          hits.push({ x: point[0], y: point[1], point: point, normal: hit.normal });
+        });
+
+        let segment = [];
+        function flush() {
+          if (segment.length < 2) {
+            segment = [];
+            return;
+          }
+          for (let i = 0; i < segment.length; i += 1) {
+            const sample = segment[i];
+            const next = segment[Math.min(segment.length - 1, i + 1)];
+            const prev = segment[Math.max(0, i - 1)];
+            const toward = i === segment.length - 1 ? prev : next;
+            const feed = norm([
+              toward.x - sample.x,
+              toward.y - sample.y,
+              toward.point[2] - sample.point[2]
+            ]) || [forward ? 1 : -1, 0, 0];
+            const axis = toolAxis(sample.normal, feed, params.leadDeg, params.tiltDeg, fiveAxis);
+            const contact = driveContact(sample.point, sample.normal, params);
+            const center = add(contact, scale(sample.normal, radius));
+            const tip = sub(center, scale(axis, radius));
+            const posed = { tip: tip, axis: axis, contact: contact };
+            if (i === 0 && lastCut) {
+              const state = { singularities: 0 };
+              previous = appendLink(points, lastCut, posed, previous, state, params, retract);
+              singularities += state.singularities;
+              previous = solveBC(axis, previous);
+            } else {
+              const solved = solveBC(axis, previous);
+              if (i === 0) {
+                previous = pushRetract(points, tip, axis, retract, previous);
+                if (previous.singular) singularities += 1;
+              }
+              if (solved.singular) singularities += 1;
+              points.push({
+                x: tip[0], y: tip[1], z: tip[2],
+                i: solved.axis[0], j: solved.axis[1], k: solved.axis[2],
+                b: solved.b, c: solved.c, rapid: false,
+                contact: contact
+              });
+              previous = solved;
+            }
+            if (i === segment.length - 1) lastCut = posed;
+          }
+          segment = [];
+        }
+
+        hits.forEach(function (hit) {
+          if (!hit) {
+            flush();
+            return;
+          }
+          segment.push(hit);
+        });
+        flush();
+      });
+    });
+
+    if (!points.some(function (point) { return !point.rapid; })) {
+      if (restSkipped > 0) throw new Error("The rest operation already finished the upward faces. Nothing is left to cut.");
+      throw new Error("No toolpath. The STL has no upward-facing surface in this stepover.");
+    }
+    const toolpath = finishToolpath(fiveAxis ? "5-axis parallel finish" : "3-axis parallel finish", "ball", params, points, singularities);
+    toolpath.tcp = fiveAxis;
+    toolpath.stats.skippedSteep = skippedSteep;
+    if (flute != null) {
+      recordFlute(toolpath, params, alongTool);
+      toolpath.stats.stepdowns = offsets.length;
+    }
+    if (restParams(params)) {
+      recordRest(toolpath, params, restSkipped);
+      toolpath.stats.stepdowns = offsets.length;
+    }
+    return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+  }
+
+  function triangleSamples(tri, spacing) {
+    const ab = Math.hypot(tri.b[0] - tri.a[0], tri.b[1] - tri.a[1], tri.b[2] - tri.a[2]);
+    const ac = Math.hypot(tri.c[0] - tri.a[0], tri.c[1] - tri.a[1], tri.c[2] - tri.a[2]);
+    const bc = Math.hypot(tri.c[0] - tri.b[0], tri.c[1] - tri.b[1], tri.c[2] - tri.b[2]);
+    const steps = Math.max(1, Math.min(8, Math.ceil(Math.max(ab, ac, bc) / spacing)));
+    const points = [];
+    for (let i = 0; i <= steps; i += 1) {
+      for (let j = 0; j <= steps - i; j += 1) {
+        const u = i / steps;
+        const v = j / steps;
+        const w = 1 - u - v;
+        points.push([
+          tri.a[0] * w + tri.b[0] * u + tri.c[0] * v,
+          tri.a[1] * w + tri.b[1] * u + tri.c[1] * v,
+          tri.a[2] * w + tri.b[2] * u + tri.c[2] * v
+        ]);
+      }
+    }
+    return points;
+  }
+
+  function collectAccessible(mesh, spacing, stickout, bMin, bMax) {
+    const kept = new Map();
+    const reach = Math.max(stickout, spacing);
+    let blocked = 0;
+    let pastTilt = 0;
+    mesh.triangles.forEach(function (tri) {
+      if (!tri.n) return;
+      const tilt = deg(Math.atan2(Math.hypot(tri.n[0], tri.n[1]), tri.n[2]));
+      if (tilt < bMin - 0.5 || tilt > bMax + 0.5) {
+        pastTilt += 1;
+        return;
+      }
+      triangleSamples(tri, spacing).forEach(function (point) {
+        const id = [
+          Math.round(point[0] / spacing),
+          Math.round(point[1] / spacing),
+          Math.round(point[2] / spacing)
+        ].join(",");
+        if (kept.has(id)) return;
+        const origin = [
+          point[0] + tri.n[0] * reach,
+          point[1] + tri.n[1] * reach,
+          point[2] + tri.n[2] * reach
+        ];
+        const hit = mesh.raycastAlong(origin, [-tri.n[0], -tri.n[1], -tri.n[2]], reach + spacing);
+        if (!hit || hit.distance < reach - Math.max(spacing, 0.5)) {
+          blocked += 1;
+          return;
+        }
+        if (kept.size >= 40000) {
+          throw new Error("Point spacing is too fine for this model. Increase point spacing and generate again.");
+        }
+        kept.set(id, { x: point[0], y: point[1], point: point, normal: tri.n });
+      });
+    });
+    return { samples: Array.from(kept.values()), blocked: blocked, pastTilt: pastTilt };
+  }
+
+  function orderAround(samples, stepover, min, max) {
+    const cx = (min[0] + max[0]) / 2;
+    const cy = (min[1] + max[1]) / 2;
+    samples.forEach(function (sample) {
+      sample.angle = Math.atan2(sample.y - cy, sample.x - cx);
+      sample.radius = Math.hypot(sample.x - cx, sample.y - cy);
+      sample.band = Math.round(sample.point[2] / stepover);
+      sample.ring = Math.round(sample.radius / stepover);
+    });
+    function rank(value) {
+      return Number.isFinite(value) ? value : 0;
+    }
+    samples.sort(function (a, b) {
+      const band = rank(b.band) - rank(a.band);
+      if (band) return band > 0 ? 1 : -1;
+      const ring = rank(b.ring) - rank(a.ring);
+      if (ring) return ring > 0 ? 1 : -1;
+      const angle = rank(a.angle) - rank(b.angle);
+      if (angle) return angle > 0 ? 1 : -1;
+      return 0;
+    });
+    const ordered = [];
+    let run = [];
+    let flip = false;
+    let last = null;
+    function dump() {
+      if (flip) run.reverse();
+      run.forEach(function (sample) { ordered.push(sample); });
+      run = [];
+      flip = !flip;
+    }
+    samples.forEach(function (sample) {
+      const id = sample.band + ":" + sample.ring;
+      if (last !== null && id !== last) dump();
+      last = id;
+      run.push(sample);
+    });
+    dump();
+    return ordered;
+  }
+
+  function poseAt(toolpath, index) {
+    const points = toolpath.points;
+    if (!points.length) return null;
+    const clamped = Math.max(0, Math.min(points.length - 1, index));
+    const start = Math.floor(clamped);
+    const end = Math.min(points.length - 1, start + 1);
+    const t = clamped - start;
+    const a = points[start];
+    const b = points[end];
+    function mix(left, right) { return left + (right - left) * t; }
+    const axis = norm([mix(a.i, b.i), mix(a.j, b.j), mix(a.k, b.k)]) || [a.i, a.j, a.k];
+    return {
+      x: mix(a.x, b.x), y: mix(a.y, b.y), z: mix(a.z, b.z),
+      i: axis[0], j: axis[1], k: axis[2],
+      b: mix(a.b, b.b), c: mix(a.c, b.c),
+      rapid: a.rapid && b.rapid
+    };
+  }
+
+  // Corner radius that stays tangent to the surface. A ball or tapered ball
+  // uses the tool radius. A flat or drill has a sharp end, so the programmed
+  // tip is the center of that end. Bull, taper, and chamfer use their corner.
+  function tipRadius(params) {
+    const radius = params.toolDiameter / 2;
+    if (params.toolType === "flat" || params.toolType === "drill") return 0;
+    if (params.toolType === "bull") return Math.min(Math.max(params.cornerRadius || 0, 0), radius);
+    if (params.toolType === "taper" || params.toolType === "chamfer") {
+      return Math.min(Math.max(params.tipDiameter || 0, 0) / 2, radius);
+    }
+    return radius;
+  }
+
+  function defaultTools() {
+    return [
+      { id: "ball6", name: "6 mm ballnose", type: "ball", diameter: 6, flute: 18, stickout: 30, number: 1, cornerRadius: 0, taperAngle: 0, tipDiameter: 6 },
+      { id: "flat10", name: "10 mm flat", type: "flat", diameter: 10, flute: 25, stickout: 40, number: 2, cornerRadius: 0, taperAngle: 0, tipDiameter: 0 },
+      { id: "bull6", name: "6 mm bullnose", type: "bull", diameter: 6, flute: 18, stickout: 30, number: 3, cornerRadius: 1, taperAngle: 0, tipDiameter: 0 },
+      { id: "taper6", name: "6 mm taper", type: "taper", diameter: 6, flute: 20, stickout: 30, number: 4, cornerRadius: 0, taperAngle: 5, tipDiameter: 1 },
+      { id: "taperball6", name: "6 mm tapered ball, 5°", type: "taperball", diameter: 6, flute: 20, stickout: 30, number: 7, cornerRadius: 3, taperAngle: 5, tipDiameter: 6 },
+      { id: "chamfer10", name: "10 mm chamfer", type: "chamfer", diameter: 10, flute: 8, stickout: 25, number: 5, cornerRadius: 0, taperAngle: 45, tipDiameter: 0 },
+      { id: "drill6", name: "6 mm drill", type: "drill", diameter: 6, flute: 30, stickout: 40, number: 6, cornerRadius: 0, taperAngle: 59, tipDiameter: 0 }
+    ];
+  }
+
+  function defaultMachines() {
+    return [
+      {
+        id: "bc-trunnion",
+        name: "BC trunnion",
+        bMin: 0,
+        bMax: 120,
+        cMin: -99999,
+        cMax: 99999,
+        xMin: -300,
+        xMax: 300,
+        yMin: -200,
+        yMax: 200,
+        zMin: -100,
+        zMax: 250
+      }
+    ];
+  }
+
+  function appendLink(points, from, to, previous, state, params, retract) {
+    const distance = Math.hypot(to.tip[0] - from.tip[0], to.tip[1] - from.tip[1], to.tip[2] - from.tip[2]);
+    const choice = linkChoice(distance, params);
+    if (choice === "stay") return emitMove(points, from, to, previous, state);
+    if (choice === "link") {
+      const lift = linkLift(params);
+      const up = add(from.tip, scale(from.axis, lift));
+      const over = add(to.tip, scale(to.axis, lift));
+      previous = pushCut(points, up, from.axis, previous, from.contact, state);
+      previous = pushCut(points, over, to.axis, previous, to.contact, state);
+      return pushCut(points, to.tip, to.axis, previous, to.contact, state);
+    }
+    previous = pushRetract(points, to.tip, to.axis, retract, previous);
+    if (previous.singular) state.singularities += 1;
+    return pushCut(points, to.tip, to.axis, previous, to.contact, state);
+  }
+
+  function cutOrdered(samples, params, radius, retract, stepover) {
+    const points = [];
+    const state = { singularities: 0 };
+    let previous = null;
+    let lastCut = null;
+    let segment = [];
+
+    function feedAt(index) {
+      const sample = segment[index];
+      const other = segment[index === segment.length - 1 ? index - 1 : index + 1];
+      const sign = index === segment.length - 1 ? -1 : 1;
+      return norm([
+        sign * (other.x - sample.x),
+        sign * (other.y - sample.y),
+        sign * (other.point[2] - sample.point[2])
+      ]) || [1, 0, 0];
+    }
+
+    function flush() {
+      if (segment.length < 2) {
+        segment = [];
+        return;
+      }
+      let last = null;
+      for (let i = 0; i < segment.length; i += 1) {
+        const sample = segment[i];
+        const current = pose(sample.point, sample.normal, feedAt(i), params, radius);
+        if (!last) {
+          if (lastCut) previous = appendLink(points, lastCut, current, previous, state, params, retract);
+          else {
+            previous = pushRetract(points, current.tip, current.axis, retract, previous);
+            if (previous.singular) state.singularities += 1;
+            previous = pushCut(points, current.tip, current.axis, previous, current.contact, state);
+          }
+        } else {
+          previous = emitMove(points, last, current, previous, state);
+        }
+        last = current;
+      }
+      lastCut = last;
+      segment = [];
+    }
+
+    samples.forEach(function (hit) {
+      if (!hit) {
+        flush();
+        return;
+      }
+      if (segment.length) {
+        const last = segment[segment.length - 1];
+        const gap = Math.hypot(hit.x - last.x, hit.y - last.y, hit.point[2] - last.point[2]);
+        if (gap > stepover * 4) flush();
+      }
+      segment.push(hit);
+    });
+    flush();
+    return { points: points, singularities: state.singularities };
+  }
+
+  function distanceToStock(point, normal, stock) {
+    const direction = norm(normal);
+    if (!direction) return 0;
+    let limit = Infinity;
+    for (let axis = 0; axis < 3; axis += 1) {
+      if (direction[axis] > 1e-8) limit = Math.min(limit, (stock.max[axis] - point[axis]) / direction[axis]);
+      else if (direction[axis] < -1e-8) limit = Math.min(limit, (stock.min[axis] - point[axis]) / direction[axis]);
+      else if (point[axis] < stock.min[axis] - 1e-6 || point[axis] > stock.max[axis] + 1e-6) return 0;
+    }
+    if (stock.shape === "round") {
+      const centerX = (stock.min[0] + stock.max[0]) / 2;
+      const centerY = (stock.min[1] + stock.max[1]) / 2;
+      const radius = (stock.max[0] - stock.min[0]) / 2;
+      const offsetX = point[0] - centerX;
+      const offsetY = point[1] - centerY;
+      const a = direction[0] * direction[0] + direction[1] * direction[1];
+      const b = 2 * (offsetX * direction[0] + offsetY * direction[1]);
+      const c = offsetX * offsetX + offsetY * offsetY - radius * radius;
+      if (a < 1e-10) {
+        if (c > 1e-6) return 0;
+      } else {
+        const disc = b * b - 4 * a * c;
+        if (disc < 0) return 0;
+        const root = (-b + Math.sqrt(Math.max(0, disc))) / (2 * a);
+        if (root < -1e-6) return 0;
+        limit = Math.min(limit, Math.max(0, root));
+      }
+    }
+    if (!Number.isFinite(limit) || limit < 0) return 0;
+    return limit;
+  }
+
+  function leaveAlong(normal, params) {
+    const radial = Number.isFinite(params.radialLeave) ? params.radialLeave : 0;
+    const axial = Number.isFinite(params.axialLeave) ? params.axialLeave : 0;
+    return normal[0] * normal[0] * radial + normal[1] * normal[1] * radial + normal[2] * axial;
+  }
+
+  // Positive flute length, or null when the tool does not give one.
+  // Missing means the older stepdown-only behavior.
+  function fluteLength(params) {
+    const flute = Number(params && params.flute);
+    if (!Number.isFinite(flute) || flute <= 0) return null;
+    return flute;
+  }
+
+  // How far the tool axis leans off the surface normal. Lead and side tilt
+  // make a cut along the normal engage more stock along the flutes.
+  function toolAlign(params) {
+    const align = Math.cos(rad(params.leadDeg || 0)) * Math.cos(rad(params.tiltDeg || 0));
+    if (!(align > 0.25)) return 0.25;
+    return align;
+  }
+
+  // Deepest single engagement along the tool, in mm. The flute wins over stepdown.
+  function axisBite(params, flute) {
+    const stepdown = Number(params.stepdown);
+    if (!Number.isFinite(stepdown) || stepdown <= 0) return flute;
+    return Math.min(stepdown, flute);
+  }
+
+  // Distances out from the finished surface. The last entry is always the surface.
+  // `limit` is the longest engagement allowed, in the same units as `bite`.
+  // Without a limit, a leftover thinner than a quarter of the bite is merged,
+  // which matches the older roughing shells. With a flute, no shell may exceed it.
+  function shellOffsets(maxRoom, bite, limit) {
+    const room = Math.max(0, maxRoom);
+    if (!(bite > 0)) return [0];
+    const strict = Number.isFinite(limit) && bite * 1.25 > limit + 1e-9;
+    if (strict && room / bite > 400) {
+      throw new Error("Flute length is too short for this stock. Increase the flute length or shorten the stock.");
+    }
+    if (!strict) {
+      const offsets = [];
+      for (let depth = room - bite; depth > bite * 0.25; depth -= bite) offsets.push(depth);
+      offsets.push(0);
+      return offsets;
+    }
+    const offsets = [];
+    let remaining = room;
+    while (remaining > bite + 1e-6) {
+      remaining -= bite;
+      offsets.push(remaining);
+    }
+    offsets.push(0);
+    return offsets;
+  }
+
+  function restParams(params) {
+    if (!params || !params.rest || typeof params.rest !== "object") return null;
+    return params.rest;
+  }
+
+  // A 3-axis reference only clears faces it can see from above.
+  // A 5-axis or indexed reference clears a face when the surface tilt is inside B.
+  function restCanReach(normal, rest) {
+    const mode = rest.mode || "";
+    if (mode === "rough") return normal[2] > 0.05;
+    if (mode === "3axis") return normal[2] > 0.2;
+    const bMin = Number(rest.bMin);
+    const bMax = Number(rest.bMax);
+    const low = Number.isFinite(bMin) ? bMin : 0;
+    const high = Number.isFinite(bMax) ? bMax : 120;
+    const tilt = deg(Math.atan2(Math.hypot(normal[0], normal[1]), normal[2]));
+    return tilt >= low - 0.5 && tilt <= high + 0.5;
+  }
+
+  // Ball and bull stepovers leave a cusp. Flat tools leave a flat floor.
+  function restCusp(rest) {
+    const type = rest.toolType || "";
+    if (type !== "ball" && type !== "bull" && type !== "taperball") return 0;
+    let radius = Number(rest.toolDiameter) / 2;
+    if (!(radius > 0)) return 0;
+    if (type === "bull") {
+      const corner = Number(rest.cornerRadius);
+      if (Number.isFinite(corner) && corner >= 0) radius = Math.min(radius, corner);
+    }
+    if (!(radius > 0)) return 0;
+    const stepover = Number(rest.stepover);
+    if (!(stepover > 0)) return 0;
+    return Math.min(radius, (stepover * stepover) / (8 * radius));
+  }
+
+  // null means the reference operation already finished this point, so skip it.
+  // Otherwise the finish room is the skin that operation left, capped by the full stock.
+  function applyRest(fullRoom, normal, params) {
+    const rest = restParams(params);
+    if (!rest) return fullRoom;
+    if (!restCanReach(normal, rest)) return fullRoom;
+    const skin = leaveAlong(normal, {
+      radialLeave: Number(rest.radialLeave),
+      axialLeave: Number(rest.axialLeave)
+    }) - leaveAlong(normal, params) + restCusp(rest);
+    if (skin < 0.02 && fullRoom > skin + 1e-9) return null;
+    return Math.min(Math.max(0, fullRoom), Math.max(0, skin));
+  }
+
+  // Without a flute or a rest operation this stays a single surface pass.
+  // A rest operation shells that skin by the stepdown.
+  function finishShells(maxRoom, params, alongTool, flute, align) {
+    if (flute != null) {
+      const factor = align > 0 ? align : 1;
+      return shellOffsets(maxRoom, alongTool * factor, flute * factor);
+    }
+    if (restParams(params)) {
+      const stepdown = Number(params.stepdown);
+      return shellOffsets(maxRoom, stepdown > 0 ? stepdown : Math.max(maxRoom, 1e-6), null);
+    }
+    return [0];
+  }
+
+  function recordRest(toolpath, params, skipped) {
+    const rest = restParams(params);
+    if (!rest) return;
+    const name = String(rest.name || "previous operation").replace(/[\r\n]+/g, " ").trim() || "previous operation";
+    toolpath.stats.restFrom = name;
+    toolpath.stats.restSkipped = skipped;
+  }
+
+  function recordFlute(toolpath, params, bite) {
+    const flute = fluteLength(params);
+    if (flute == null) return;
+    const stepdown = Number(params.stepdown);
+    toolpath.stats.flute = flute;
+    toolpath.stats.depthOfCut = bite;
+    toolpath.stats.fluteLimited = Number.isFinite(stepdown) && stepdown > flute + 1e-9;
+  }
+
+  function shiftSample(sample, extra, direction) {
+    if (!(extra > 0)) return sample;
+    const point = [
+      sample.point[0] + direction[0] * extra,
+      sample.point[1] + direction[1] * extra,
+      sample.point[2] + direction[2] * extra
+    ];
+    return { x: point[0], y: point[1], point: point, normal: sample.normal };
+  }
+
+  function orderedHits(samples, stepover, bounds) {
+    const ordered = orderAround(samples, stepover, bounds.min, bounds.max);
+    const hits = [];
+    ordered.forEach(function (sample, index) {
+      if (index > 0) {
+        const previousSample = ordered[index - 1];
+        const gap = Math.hypot(
+          sample.x - previousSample.x,
+          sample.y - previousSample.y,
+          sample.point[2] - previousSample.point[2]
+        );
+        if (gap > stepover * 4) hits.push(null);
+      }
+      hits.push(sample);
+    });
+    return hits;
+  }
+
+  function generateSimultaneous(mesh, params) {
+    if (!mesh || typeof mesh.raycast !== "function") {
+      throw new Error("Load an STL model first.");
+    }
+    const stepover = params.stepover;
+    const spacing = params.pointSpacing;
+    const retract = params.retract;
+    let radius = params.toolDiameter / 2;
+    requirePositive(stepover, "Stepover");
+    requirePositive(spacing, "Point spacing");
+    requirePositive(retract, "Retract");
+    requirePositive(params.toolDiameter, "Tool diameter");
+    requirePositive(params.feed, "Feed");
+    requirePositive(params.spindle, "Spindle");
+    radius = tipRadius(params);
+    const bMin = Number.isFinite(params.bMin) ? params.bMin : 0;
+    const bMax = Number.isFinite(params.bMax) ? params.bMax : 120;
+    const stickout = Number.isFinite(params.stickout) ? params.stickout : 30;
+    if (!(bMax > bMin)) throw new Error("Machine B max must be greater than B min.");
+    requirePositive(stickout, "Tool stickout");
+    const source = mesh;
+    const prepared = prepare(mesh, params);
+    mesh = prepared.mesh;
+
+    const found = collectAccessible(mesh, spacing, stickout, bMin, bMax);
+    found.samples = keepAboveHolder(found.samples, mesh, params);
+    const flute = fluteLength(params);
+    const alongTool = flute == null ? null : axisBite(params, flute);
+    let maxRoom = 0;
+    let restSkipped = 0;
+    const kept = [];
+    found.samples.forEach(function (sample) {
+      if (flute == null && !restParams(params)) {
+        kept.push(sample);
+        return;
+      }
+      const full = distanceToStock(sample.point, sample.normal, prepared.stock) - leaveAlong(sample.normal, params);
+      const room = applyRest(full, sample.normal, params);
+      if (room == null) {
+        restSkipped += 1;
+        return;
+      }
+      sample.room = room;
+      if (room > maxRoom) maxRoom = room;
+      kept.push(sample);
+    });
+    const offsets = finishShells(maxRoom, params, alongTool, flute, toolAlign(params));
+    const points = [];
+    let singularities = 0;
+    offsets.forEach(function (extra) {
+      const layer = [];
+      kept.forEach(function (sample) {
+        if (extra > 0 && sample.room + 1e-6 < extra) return;
+        const direction = sample.normal;
+        layer.push(shiftSample(sample, extra, direction));
+      });
+      if (layer.length < 2) return;
+      const cuts = cutOrdered(orderedHits(layer, stepover, mesh.bounds), params, radius, retract, stepover);
+      cuts.points.forEach(function (point) { points.push(point); });
+      singularities += cuts.singularities;
+    });
+
+    if (!points.some(function (point) { return !point.rapid; })) {
+      if (restSkipped > 0) throw new Error("The rest operation already finished this surface. Nothing is left to cut.");
+      throw new Error("No reachable surface. Raise B max or tool stickout so the tool can approach the face, neck, and hair.");
+    }
+    const toolpath = finishToolpath("simultaneous 5-axis finish", params.toolType || "ball", params, points, singularities);
+    toolpath.tcp = true;
+    toolpath.stats.blocked = found.blocked;
+    toolpath.stats.pastTilt = found.pastTilt;
+    toolpath.stats.tiltedPoints = toolpath.points.filter(function (point) {
+      return !point.rapid && point.k < 0.5;
+    }).length;
+    if (restParams(params)) {
+      recordRest(toolpath, params, restSkipped);
+      toolpath.stats.stepdowns = offsets.length;
+    }
+    if (flute != null) {
+      recordFlute(toolpath, params, alongTool);
+      toolpath.stats.stepdowns = offsets.length;
+    }
+    return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+  }
+
+  // B nearest 90 degrees that this trunnion can reach. That presents the side
+  // of the stock so C can carry the cutter all the way around.
+  function sideTilt(params) {
+    const bMin = Number.isFinite(params.bMin) ? params.bMin : 0;
+    const bMax = Number.isFinite(params.bMax) ? params.bMax : 120;
+    if (!(bMax > bMin)) return null;
+    return Math.min(bMax, Math.max(bMin, 90));
+  }
+
+  // Leave the stock under the model unless the operation asks to cut it.
+  // A side cutter also stays one radius above that bottom so the body does not
+  // dig under the part and drop it off the machine.
+  function sideFloor(mesh, stock, params, toolRadius) {
+    if (params && params.cutUnder === true) return stock.min[2];
+    const bottom = mesh && mesh.bounds ? mesh.bounds.min[2] : stock.min[2];
+    return Math.max(stock.min[2], bottom + Math.max(toolRadius, 0));
+  }
+
+  function keepAboveHolder(samples, mesh, params) {
+    if (params && params.cutUnder === true) return samples;
+    const bottom = mesh && mesh.bounds ? mesh.bounds.min[2] : -Infinity;
+    return samples.filter(function (sample) {
+      return sample.normal[2] >= -0.05 && sample.point[2] >= bottom - 0.05;
+    });
+  }
+
+  function levelPlanes(top, deepest, bite, limitFloor) {
+    const levels = [];
+    let plane = top;
+    const floor = Number.isFinite(limitFloor) ? limitFloor : -Infinity;
+    while (plane > deepest + 1e-6 && plane > floor + 1e-6) {
+      let next = plane - bite;
+      if (next < deepest) next = deepest;
+      if (next < floor) next = floor;
+      if (next >= plane - 1e-6) break;
+      levels.push(next);
+      plane = next;
+    }
+    return levels;
+  }
+
+  function radialDirs(count) {
+    const dirs = [];
+    const steps = Math.max(12, Math.min(72, count));
+    for (let i = 0; i < steps; i += 1) {
+      const theta = (i / steps) * Math.PI * 2;
+      dirs.push([Math.cos(theta), Math.sin(theta), theta]);
+    }
+    return dirs;
+  }
+
+  function stockReach(stock, center, dir) {
+    let t = Infinity;
+    const minX = stock.min[0];
+    const maxX = stock.max[0];
+    const minY = stock.min[1];
+    const maxY = stock.max[1];
+    if (dir[0] > 1e-9) t = Math.min(t, (maxX - center[0]) / dir[0]);
+    else if (dir[0] < -1e-9) t = Math.min(t, (minX - center[0]) / dir[0]);
+    else if (center[0] < minX || center[0] > maxX) return 0;
+    if (dir[1] > 1e-9) t = Math.min(t, (maxY - center[1]) / dir[1]);
+    else if (dir[1] < -1e-9) t = Math.min(t, (minY - center[1]) / dir[1]);
+    else if (center[1] < minY || center[1] > maxY) return 0;
+    if (stock.shape === "round") {
+      t = Math.min(t, Math.max(0, (stock.max[0] - stock.min[0]) / 2));
+    }
+    if (!Number.isFinite(t) || t < 0) return 0;
+    return t;
+  }
+
+  // How far from the stock center the tip may come at this angle and height.
+  // A side wall stops the tip on the wall. A floor under the cutter stops it
+  // a tool radius outside that floor, so the body does not plow across the top.
+  function profileRadius(mesh, stock, center, dir, z, toolRadius, stand) {
+    const reach = stockReach(stock, center, dir);
+    if (!(reach > 0.2)) return { reach: 0, inner: 0 };
+    let surface = 0;
+    const heights = [z, z + toolRadius * 0.75, z - toolRadius * 0.75];
+    heights.forEach(function (height) {
+      const origin = [
+        center[0] + dir[0] * (reach + toolRadius + 2),
+        center[1] + dir[1] * (reach + toolRadius + 2),
+        height
+      ];
+      const hit = mesh.raycastAlong(origin, [-dir[0], -dir[1], 0], reach + toolRadius + 4);
+      if (!hit || !hit.point) return;
+      const along = (hit.point[0] - center[0]) * dir[0] + (hit.point[1] - center[1]) * dir[1];
+      if (along > surface) surface = along;
+    });
+    const step = Math.max(toolRadius * 0.5, 0.8);
+    let column = 0;
+    for (let r = 0; r <= reach; r += step) {
+      const top = mesh.raycast(center[0] + dir[0] * r, center[1] + dir[1] * r);
+      if (top && top.z >= z - toolRadius - 1e-4 && top.z <= z + toolRadius + 1e-4) column = r;
+    }
+    let inner = surface > 0 ? surface + stand : 0;
+    if (!(surface > 0) && column > 0) inner = column + Math.max(stand, toolRadius);
+    else if (column > surface + toolRadius * 0.25) inner = Math.max(inner, column + stand);
+    return { reach: reach, inner: inner, surface: surface, column: column };
+  }
+
+  function convexHull(points) {
+    const uniq = [];
+    const seen = new Set();
+    points.forEach(function (point) {
+      const key = Math.round(point[0] * 100) + "," + Math.round(point[1] * 100);
+      if (seen.has(key)) return;
+      seen.add(key);
+      uniq.push(point);
+    });
+    if (uniq.length < 3) return uniq;
+    uniq.sort(function (a, b) { return a[0] - b[0] || a[1] - b[1]; });
+    function turn(o, a, b) {
+      return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    }
+    const lower = [];
+    uniq.forEach(function (point) {
+      while (lower.length >= 2 && turn(lower[lower.length - 2], lower[lower.length - 1], point) <= 0) lower.pop();
+      lower.push(point);
+    });
+    const upper = [];
+    for (let i = uniq.length - 1; i >= 0; i -= 1) {
+      const point = uniq[i];
+      while (upper.length >= 2 && turn(upper[upper.length - 2], upper[upper.length - 1], point) <= 0) upper.pop();
+      upper.push(point);
+    }
+    lower.pop();
+    upper.pop();
+    return lower.concat(upper);
+  }
+
+  function supportOf(hull, center, dir) {
+    let best = -Infinity;
+    for (let i = 0; i < hull.length; i += 1) {
+      const value = (hull[i][0] - center[0]) * dir[0] + (hull[i][1] - center[1]) * dir[1];
+      if (value > best) best = value;
+    }
+    return best;
+  }
+
+  // The slice the horizontal cutter can hit. Staying outside its convex hull
+  // keeps a full turn from cutting a chord through the model.
+  function fitSlice(profiles, mesh, center, z, toolRadius, stand) {
+    const wall = [];
+    const column = [];
+    const seen = new Set();
+    mesh.triangles.forEach(function (tri) {
+      [tri.a, tri.b, tri.c].forEach(function (vertex) {
+        if (vertex[2] < z - toolRadius - 1e-4 || vertex[2] > z + toolRadius + 1e-4) return;
+        const key = Math.round(vertex[0] * 50) + "," + Math.round(vertex[1] * 50);
+        if (seen.has(key)) return;
+        seen.add(key);
+        wall.push(vertex);
+      });
+    });
+    profiles.forEach(function (profile) {
+      if (profile.surface > 0) {
+        wall.push([center[0] + profile.dir[0] * profile.surface, center[1] + profile.dir[1] * profile.surface]);
+      }
+      if (profile.column > 0) {
+        column.push([center[0] + profile.dir[0] * profile.column, center[1] + profile.dir[1] * profile.column]);
+      }
+    });
+    const wallHull = convexHull(wall);
+    const columnHull = convexHull(column);
+    profiles.forEach(function (profile) {
+      let inner = 0;
+      const wallSupport = supportOf(wallHull, center, profile.dir);
+      const columnSupport = supportOf(columnHull, center, profile.dir);
+      if (wallSupport > 0) inner = Math.max(inner, wallSupport + stand);
+      if (columnSupport > 0) inner = Math.max(inner, columnSupport + Math.max(stand, toolRadius));
+      profile.inner = inner;
+    });
+  }
+
+  function emitAxis(points, previous, tip, axis, rapid, markIndex, feed) {
+    const solved = solveBC(axis, previous);
+    points.push({
+      x: tip[0], y: tip[1], z: tip[2],
+      i: solved.axis[0], j: solved.axis[1], k: solved.axis[2],
+      b: solved.b, c: solved.c,
+      rapid: !!rapid, index: !!markIndex, feed: feed,
+      contact: [tip[0], tip[1], tip[2]]
+    });
+    return solved;
+  }
+
+  function raiseClear(points, previous, stock, clearance) {
+    if (!points.length) return previous;
+    const last = points[points.length - 1];
+    const safeZ = stock.max[2] + clearance;
+    if (last.z >= safeZ - 1e-6) return previous || last;
+    return emitAxis(points, previous || last, [last.x, last.y, safeZ], [last.i, last.j, last.k], true, false);
+  }
+
+  // Full turns around the stock. Each pass holds one height and one radial
+  // stock allowance, so C advances evenly instead of jumping across the part.
+  function appendRotary(points, mesh, stock, params, tilt, bite, clearance) {
+    const toolRadius = params.toolDiameter / 2;
+    const stand = toolRadius - tipRadius(params) + (Number.isFinite(params.radialLeave) ? params.radialLeave : 0);
+    const center = [(stock.min[0] + stock.max[0]) / 2, (stock.min[1] + stock.max[1]) / 2];
+    const spacing = Math.max(params.pointSpacing || bite, 0.5);
+    const reachGuess = Math.max(stock.max[0] - stock.min[0], stock.max[1] - stock.min[1]) / 2;
+    const dirs = radialDirs(Math.ceil((Math.PI * 2 * Math.max(reachGuess, spacing)) / spacing));
+    const levels = levelPlanes(stock.max[2], sideFloor(mesh, stock, params, toolRadius), bite, -Infinity);
+    let previous = points.length ? points[points.length - 1] : null;
+    previous = raiseClear(points, previous, stock, clearance);
+    let turns = 0;
+    levels.forEach(function (z) {
+      const profiles = dirs.map(function (dir) {
+        const profile = profileRadius(mesh, stock, center, dir, z, toolRadius, stand);
+        return { dir: dir, reach: profile.reach, inner: profile.inner, surface: profile.surface, column: profile.column };
+      });
+      fitSlice(profiles, mesh, center, z, toolRadius, stand);
+      let room = 0;
+      profiles.forEach(function (profile) {
+        room = Math.max(room, profile.reach - Math.min(profile.reach, profile.inner));
+      });
+      const extras = [Math.max(0, room)];
+      let left = room;
+      while (left > bite + 1e-6) {
+        left -= bite;
+        extras.push(left);
+      }
+      if (extras[extras.length - 1] > 0.05) extras.push(0);
+      extras.forEach(function (extra, index) {
+        // Reverse at the end of a turn so the next pass comes back instead of
+        // winding the rotary another full revolution.
+        let forward = true;
+        if (previous && Number.isFinite(previous.c)) {
+          const mod = ((previous.c % 360) + 360) % 360;
+          if (mod > 180 || (mod < 1e-3 && previous.c > 1)) forward = false;
+        }
+        const loop = [];
+        const count = profiles.length;
+        for (let n = 0; n <= count; n += 1) {
+          const indexOn = forward ? (n % count) : ((count - (n % count)) % count);
+          const sample = profiles[indexOn];
+          let theta = sample.dir[2];
+          if (forward && n === count) theta += Math.PI * 2;
+          if (!forward && n === 0) theta += Math.PI * 2;
+          // Keep every angle. Dropping a sample makes C jump while the tip
+          // barely moves. Open angles stay on a core circle instead of the center.
+          if (!(sample.reach > 0.2)) continue;
+          const radius = Math.min(sample.reach, Math.max(0, sample.inner) + extra);
+          const use = Math.min(sample.reach, Math.max(radius, Math.min(sample.reach, toolRadius)));
+          loop.push({
+            tip: [center[0] + sample.dir[0] * use, center[1] + sample.dir[1] * use, z],
+            axis: forwardBC(tilt, theta * 180 / Math.PI)
+          });
+        }
+        if (loop.length < 8) return;
+        const first = loop[0];
+        if (index === 0) {
+          const safeZ = stock.max[2] + clearance;
+          previous = emitAxis(points, previous, [first.tip[0], first.tip[1], safeZ], first.axis, true, true, null);
+          previous = emitAxis(points, previous, first.tip, first.axis, true, false, null);
+        }
+        const start = index === 0 ? 1 : 0;
+        for (let n = start; n < loop.length; n += 1) {
+          const prevTip = n === 0 ? null : loop[n - 1].tip;
+          const gap = prevTip ? Math.hypot(loop[n].tip[0] - prevTip[0], loop[n].tip[1] - prevTip[1], loop[n].tip[2] - prevTip[2]) : 0;
+          if (prevTip && gap > spacing * 4) {
+            const safeZ = stock.max[2] + clearance;
+            previous = emitAxis(points, previous, [prevTip[0], prevTip[1], safeZ], loop[n - 1].axis, true, false, null);
+            previous = emitAxis(points, previous, [loop[n].tip[0], loop[n].tip[1], safeZ], loop[n].axis, true, false, null);
+            previous = emitAxis(points, previous, loop[n].tip, loop[n].axis, true, false, null);
+          }
+          previous = emitAxis(points, previous, loop[n].tip, loop[n].axis, false, false, params.feed);
+        }
+        turns += 1;
+      });
+      previous = raiseClear(points, previous, stock, clearance);
+    });
+    return turns;
+  }
+
+  // One locked B/C per index step, rastered from that side. The stations
+  // together turn a full 360. C changes only on a rapid above the stock.
+  function appendStations(points, mesh, stock, params, tilt, bite, clearance) {
+    const toolRadius = params.toolDiameter / 2;
+    const stand = toolRadius - tipRadius(params) + (Number.isFinite(params.radialLeave) ? params.radialLeave : 0);
+    const center = [(stock.min[0] + stock.max[0]) / 2, (stock.min[1] + stock.max[1]) / 2];
+    const spacing = Math.max(params.pointSpacing || bite, params.stepover || bite, 0.5);
+    const reachGuess = Math.max(stock.max[0] - stock.min[0], stock.max[1] - stock.min[1]) / 2;
+    const dirs = radialDirs(Math.ceil((Math.PI * 2 * Math.max(reachGuess, spacing)) / spacing));
+    const indexAngle = Number.isFinite(params.indexAngle) && params.indexAngle > 0 ? params.indexAngle : 30;
+    const stations = Math.max(4, Math.round(360 / indexAngle));
+    const levels = levelPlanes(stock.max[2], sideFloor(mesh, stock, params, toolRadius), bite, -Infinity);
+    let previous = points.length ? points[points.length - 1] : null;
+    previous = raiseClear(points, previous, stock, clearance);
+    const sMax = reachGuess + toolRadius;
+    levels.forEach(function (z) {
+      const profiles = dirs.map(function (dir) {
+        const profile = profileRadius(mesh, stock, center, dir, z, toolRadius, stand);
+        return {
+          dir: dir, angle: dir[2], reach: profile.reach, inner: profile.inner,
+          surface: profile.surface, column: profile.column
+        };
+      });
+      fitSlice(profiles, mesh, center, z, toolRadius, stand);
+      const reverse = previous && Number.isFinite(previous.c) && ((((previous.c % 360) + 360) % 360) > 180 || (Math.abs(previous.c % 360) < 1e-3 && previous.c > 1));
+      function at(theta) {
+        let angle = theta % (Math.PI * 2);
+        if (angle < 0) angle += Math.PI * 2;
+        const slot = angle / (Math.PI * 2) * profiles.length;
+        const low = Math.floor(slot) % profiles.length;
+        const high = (low + 1) % profiles.length;
+        const mix = slot - Math.floor(slot);
+        return {
+          reach: profiles[low].reach + (profiles[high].reach - profiles[low].reach) * mix,
+          inner: profiles[low].inner + (profiles[high].inner - profiles[low].inner) * mix
+        };
+      }
+      for (let step = 0; step < stations; step += 1) {
+        const station = reverse ? stations - 1 - step : step;
+        const theta = (station / stations) * Math.PI * 2;
+        const radial = [Math.cos(theta), Math.sin(theta)];
+        const uHat = [-Math.sin(theta), Math.cos(theta)];
+        const axis = forwardBC(tilt, theta * 180 / Math.PI);
+        const fluteLimit = fluteLength(params);
+        let runLo = null;
+        let runHi = null;
+        function axialOf(tip) {
+          return tip[0] * axis[0] + tip[1] * axis[1] + tip[2] * axis[2];
+        }
+        function fits(tip) {
+          if (!(fluteLimit > 0) || runLo == null) return true;
+          const value = axialOf(tip);
+          return Math.max(runHi, value) - Math.min(runLo, value) <= fluteLimit + 0.05;
+        }
+        function note(tip) {
+          const value = axialOf(tip);
+          runLo = runLo == null ? value : Math.min(runLo, value);
+          runHi = runHi == null ? value : Math.max(runHi, value);
+        }
+        const uValues = [];
+        for (let u = -sMax; u <= sMax + 1e-6; u += spacing) uValues.push(u);
+        let room = 0;
+        uValues.forEach(function (u) {
+          const profile = at(Math.atan2(u, Math.max(sMax, 1)));
+          room = Math.max(room, profile.reach);
+        });
+        const depths = [];
+        let s = room;
+        if (!(s > 0)) continue;
+        depths.push(s);
+        while (s > bite + 1e-6) {
+          s -= bite;
+          depths.push(s);
+        }
+        if (depths[depths.length - 1] > 0.05) depths.push(0);
+        let entry = true;
+        depths.forEach(function (depth) {
+          const across = entry ? uValues : uValues.slice().reverse();
+          const row = [];
+          across.forEach(function (u) {
+            const radius = Math.hypot(depth, u);
+            const angle = Math.atan2(
+              radial[1] * depth + uHat[1] * u,
+              radial[0] * depth + uHat[0] * u
+            );
+            const profile = at(angle);
+            if (!(profile.reach > 0.2) || radius > profile.reach + 0.2 || radius + 1e-4 < profile.inner) return;
+            row.push([
+              center[0] + radial[0] * depth + uHat[0] * u,
+              center[1] + radial[1] * depth + uHat[1] * u,
+              z
+            ]);
+          });
+          if (row.length < 2) return;
+          const safeZ = stock.max[2] + clearance;
+          const link = points.length && !points[points.length - 1].rapid
+            ? Math.hypot(row[0][0] - points[points.length - 1].x, row[0][1] - points[points.length - 1].y, row[0][2] - points[points.length - 1].z)
+            : Infinity;
+          const canLink = link <= spacing * 3 && fits(row[0]);
+          if (!canLink) {
+            previous = emitAxis(points, previous, [row[0][0], row[0][1], safeZ], axis, true, entry, null);
+            previous = emitAxis(points, previous, row[0], axis, true, false, null);
+            runLo = null;
+            runHi = null;
+          }
+          for (let n = canLink ? 0 : 1; n < row.length; n += 1) {
+            const prevTip = n === 0
+              ? [points[points.length - 1].x, points[points.length - 1].y, points[points.length - 1].z]
+              : row[n - 1];
+            const gap = Math.hypot(row[n][0] - prevTip[0], row[n][1] - prevTip[1], row[n][2] - prevTip[2]);
+            if ((n > 0 && gap > spacing * 2.5) || !fits(row[n])) {
+              previous = emitAxis(points, previous, [prevTip[0], prevTip[1], safeZ], axis, true, false, null);
+              previous = emitAxis(points, previous, [row[n][0], row[n][1], safeZ], axis, true, false, null);
+              previous = emitAxis(points, previous, row[n], axis, true, false, null);
+              runLo = null;
+              runHi = null;
+            }
+            previous = emitAxis(points, previous, row[n], axis, false, false, params.feed);
+            note(row[n]);
+          }
+          entry = false;
+        });
+        previous = raiseClear(points, previous, stock, clearance);
+      }
+    });
+    return stations;
+  }
+
+  function generateSimultaneousRough(mesh, params) {
+    if (!mesh || typeof mesh.raycast !== "function") {
+      throw new Error("Load an STL model first.");
+    }
+    const stepover = params.stepover;
+    const spacing = params.pointSpacing;
+    const stepdown = params.stepdown;
+    const retract = params.retract;
+    let radius = params.toolDiameter / 2;
+    requirePositive(stepover, "Stepover");
+    requirePositive(spacing, "Point spacing");
+    requirePositive(stepdown, "Stepdown");
+    requirePositive(retract, "Retract");
+    requirePositive(params.toolDiameter, "Tool diameter");
+    requirePositive(params.feed, "Feed");
+    requirePositive(params.spindle, "Spindle");
+    radius = tipRadius(params);
+    const bMin = Number.isFinite(params.bMin) ? params.bMin : 0;
+    const bMax = Number.isFinite(params.bMax) ? params.bMax : 120;
+    const stickout = Number.isFinite(params.stickout) ? params.stickout : 30;
+    if (!(bMax > bMin)) throw new Error("Machine B max must be greater than B min.");
+    requirePositive(stickout, "Tool stickout");
+    const source = mesh;
+    const prepared = prepare(mesh, params);
+    mesh = prepared.mesh;
+    const flute = fluteLength(params);
+    const alongTool = flute == null ? stepdown : Math.min(stepdown, flute);
+    const clearance = Number(params.clearance) > 0 ? Number(params.clearance) : retract;
+    const tilt = sideTilt(params);
+    if (tilt == null) throw new Error("Machine B max must be greater than B min.");
+    const points = [];
+    let carried = 0;
+    if (params.zClear !== true) {
+      const vertical = generateRough(source, Object.assign({}, params, { zClear: false, clearance: clearance }));
+      vertical.points.forEach(function (point) { points.push(point); });
+      carried = vertical.stats && vertical.stats.gougesAvoided || 0;
+    }
+    const turns = appendRotary(points, mesh, prepared.stock, params, tilt, alongTool, clearance);
+    if (!points.some(function (point) { return !point.rapid; })) {
+      throw new Error("No simultaneous roughing passes. Add stock around the model or reduce the stock to leave.");
+    }
+    const toolpath = finishToolpath("simultaneous 5-axis roughing", params.toolType || "ball", params, points, 0);
+    toolpath.tcp = true;
+    toolpath.stats.stepdowns = Math.max(turns, 1);
+    toolpath.stats.rotary = turns;
+    if (carried) toolpath.stats.gougesAvoided = carried;
+    recordFlute(toolpath, params, alongTool);
+    toolpath.stats.tiltedPoints = points.filter(function (point) {
+      return !point.rapid && point.k < 0.5;
+    }).length;
+    return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+  }
+
+  function axisFrame(axis) {
+    const tool = norm(axis) || [0, 0, 1];
+    const helper = Math.abs(tool[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+    const u = norm(cross(helper, tool)) || [1, 0, 0];
+    const v = norm(cross(tool, u)) || [0, 1, 0];
+    return { tool: tool, u: u, v: v };
+  }
+
+  // One orientation may only cover `flute` mm along the tool. The next band
+  // is a new pass, so the shank above the flutes stays out of the cut.
+  function axialBands(samples, axis, flute) {
+    if (!(flute > 0) || samples.length < 2) return [samples];
+    const tagged = samples.map(function (sample) {
+      return {
+        sample: sample,
+        axial: sample.point[0] * axis[0] + sample.point[1] * axis[1] + sample.point[2] * axis[2]
+      };
+    });
+    tagged.sort(function (a, b) { return b.axial - a.axial; });
+    if (tagged[0].axial - tagged[tagged.length - 1].axial <= flute + 1e-6) return [samples];
+    const bands = [];
+    let start = 0;
+    while (start < tagged.length) {
+      const high = tagged[start].axial;
+      let end = start + 1;
+      while (end < tagged.length && high - tagged[end].axial <= flute + 1e-6) end += 1;
+      const group = [];
+      for (let i = start; i < end; i += 1) group.push(tagged[i].sample);
+      bands.push(group);
+      start = end;
+    }
+    return bands;
+  }
+
+  function indexBins(samples, indexAngle) {
+    const bins = new Map();
+    samples.forEach(function (sample) {
+      const normal = sample.normal;
+      const tilt = deg(Math.atan2(Math.hypot(normal[0], normal[1]), normal[2]));
+      const azimuth = Math.atan2(normal[1], normal[0]) * 180 / Math.PI;
+      const key = tilt < indexAngle / 2
+        ? "top"
+        : Math.round(tilt / indexAngle) + ":" + Math.round((((azimuth % 360) + 360) % 360) / indexAngle);
+      let bin = bins.get(key);
+      if (!bin) {
+        bin = { samples: [], sum: [0, 0, 0] };
+        bins.set(key, bin);
+      }
+      bin.samples.push(sample);
+      bin.sum = add(bin.sum, normal);
+    });
+    const grouped = [];
+    bins.forEach(function (bin) {
+      const axis = norm(bin.sum);
+      if (!axis || bin.samples.length < 2) return;
+      grouped.push({ axis: axis, samples: bin.samples, tilt: Math.acos(Math.max(-1, Math.min(1, axis[2]))) });
+    });
+    grouped.sort(function (a, b) { return a.tilt - b.tilt; });
+    return grouped;
+  }
+
+  function machineIndex(points, samples, locked, params, radius, retract, stepover, previous) {
+    const frame = axisFrame(locked);
+    const solved = solveBC(frame.tool, previous);
+    const origin = samples[0].point;
+    const rows = new Map();
+    samples.forEach(function (sample) {
+      const relative = sub(sample.point, origin);
+      const copy = {
+        point: sample.point,
+        normal: sample.normal,
+        u: dot(relative, frame.u),
+        v: dot(relative, frame.v)
+      };
+      const row = Math.round(copy.v / stepover);
+      if (!rows.has(row)) rows.set(row, []);
+      rows.get(row).push(copy);
+    });
+    const keys = Array.from(rows.keys()).sort(function (a, b) { return a - b; });
+    let started = false;
+
+    function poseAtSample(sample) {
+      const contact = driveContact(sample.point, sample.normal, params);
+      const center = add(contact, scale(sample.normal, radius));
+      return { tip: sub(center, scale(solved.axis, radius)), contact: contact };
+    }
+
+    function pushAt(sample, rapid, markIndex) {
+      const posed = poseAtSample(sample);
+      points.push({
+        x: posed.tip[0], y: posed.tip[1], z: posed.tip[2],
+        i: solved.axis[0], j: solved.axis[1], k: solved.axis[2],
+        b: solved.b, c: solved.c,
+        rapid: rapid, contact: posed.contact, index: markIndex || false
+      });
+      return posed.tip;
+    }
+
+    function retractFrom(tip) {
+      points.push({
+        x: tip[0] + solved.axis[0] * retract,
+        y: tip[1] + solved.axis[1] * retract,
+        z: tip[2] + solved.axis[2] * retract,
+        i: solved.axis[0], j: solved.axis[1], k: solved.axis[2],
+        b: solved.b, c: solved.c, rapid: true
+      });
+    }
+
+    keys.forEach(function (key, index) {
+      const row = rows.get(key).slice().sort(function (a, b) { return a.u - b.u; });
+      if (index % 2 === 1) row.reverse();
+      let lastTip = null;
+      row.forEach(function (sample) {
+        if (!started) {
+          if (points.length) {
+            const last = points[points.length - 1];
+            points.push({
+              x: last.x + last.i * retract, y: last.y + last.j * retract, z: last.z + last.k * retract,
+              i: last.i, j: last.j, k: last.k, b: last.b, c: last.c, rapid: true
+            });
+          }
+          const approach = poseAtSample(sample);
+          points.push({
+            x: approach.tip[0] + solved.axis[0] * retract,
+            y: approach.tip[1] + solved.axis[1] * retract,
+            z: approach.tip[2] + solved.axis[2] * retract,
+            i: solved.axis[0], j: solved.axis[1], k: solved.axis[2],
+            b: solved.b, c: solved.c, rapid: true, index: true
+          });
+          lastTip = pushAt(sample, false, false);
+          started = true;
+          return;
+        }
+        const next = poseAtSample(sample);
+        const gap = lastTip ? Math.hypot(next.tip[0] - lastTip[0], next.tip[1] - lastTip[1], next.tip[2] - lastTip[2]) : 0;
+        if (gap > stepover * 4) {
+          const choice = linkChoice(gap, params);
+          if (choice === "link") {
+            const lift = linkLift(params);
+            points.push({
+              x: lastTip[0] + solved.axis[0] * lift,
+              y: lastTip[1] + solved.axis[1] * lift,
+              z: lastTip[2] + solved.axis[2] * lift,
+              i: solved.axis[0], j: solved.axis[1], k: solved.axis[2],
+              b: solved.b, c: solved.c, rapid: false
+            });
+            points.push({
+              x: next.tip[0] + solved.axis[0] * lift,
+              y: next.tip[1] + solved.axis[1] * lift,
+              z: next.tip[2] + solved.axis[2] * lift,
+              i: solved.axis[0], j: solved.axis[1], k: solved.axis[2],
+              b: solved.b, c: solved.c, rapid: false
+            });
+          } else if (choice !== "stay") {
+            retractFrom(lastTip);
+            points.push({
+              x: next.tip[0] + solved.axis[0] * retract,
+              y: next.tip[1] + solved.axis[1] * retract,
+              z: next.tip[2] + solved.axis[2] * retract,
+              i: solved.axis[0], j: solved.axis[1], k: solved.axis[2],
+              b: solved.b, c: solved.c, rapid: true
+            });
+          }
+        }
+        lastTip = pushAt(sample, false, false);
+      });
+    });
+    return solved;
+  }
+
+  function generateIndexed(mesh, params) {
+    if (!mesh || typeof mesh.raycast !== "function") {
+      throw new Error("Load an STL model first.");
+    }
+    const rough = params.roughIndex === true;
+    const source = mesh;
+    const stepover = params.stepover;
+    const spacing = params.pointSpacing;
+    const stepdown = params.stepdown;
+    const retract = params.retract;
+    const indexAngle = Number.isFinite(params.indexAngle) && params.indexAngle > 0 ? params.indexAngle : 30;
+    let radius = params.toolDiameter / 2;
+    requirePositive(stepover, "Stepover");
+    requirePositive(spacing, "Point spacing");
+    requirePositive(retract, "Retract");
+    requirePositive(params.toolDiameter, "Tool diameter");
+    requirePositive(params.feed, "Feed");
+    requirePositive(params.spindle, "Spindle");
+    if (rough) requirePositive(stepdown, "Stepdown");
+    radius = tipRadius(params);
+    const bMin = Number.isFinite(params.bMin) ? params.bMin : 0;
+    const bMax = Number.isFinite(params.bMax) ? params.bMax : 120;
+    const stickout = Number.isFinite(params.stickout) ? params.stickout : 30;
+    if (!(bMax > bMin)) throw new Error("Machine B max must be greater than B min.");
+    requirePositive(stickout, "Tool stickout");
+    const prepared = prepare(mesh, params);
+    mesh = prepared.mesh;
+    if (rough) {
+      const flute = fluteLength(params);
+      const alongTool = flute == null ? stepdown : axisBite(params, flute);
+      const clearance = Number(params.clearance) > 0 ? Number(params.clearance) : retract;
+      const tilt = sideTilt(params);
+      if (tilt == null) throw new Error("Machine B max must be greater than B min.");
+      const points = [];
+      let carried = 0;
+      if (params.zClear !== true) {
+        const vertical = generateRough(source, Object.assign({}, params, { zClear: false, clearance: clearance }));
+        vertical.points.forEach(function (point) { points.push(point); });
+        carried = vertical.stats && vertical.stats.gougesAvoided || 0;
+      }
+      const stations = appendStations(points, mesh, prepared.stock, params, tilt, alongTool, clearance);
+      if (!points.some(function (point) { return !point.rapid; })) {
+        throw new Error("No indexed toolpath. Increase the index angle or add stock around the model.");
+      }
+      const toolpath = finishToolpath("auto index roughing", params.toolType || "ball", params, points, 0);
+      toolpath.tcp = true;
+      toolpath.stats.indexes = stations;
+      toolpath.stats.stepdowns = stations;
+      if (carried) toolpath.stats.gougesAvoided = carried;
+      recordFlute(toolpath, params, alongTool);
+      return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+    }
+    const found = collectAccessible(mesh, spacing, stickout, bMin, bMax);
+    found.samples = keepAboveHolder(found.samples, mesh, params);
+    const bins = indexBins(found.samples, indexAngle).filter(function (bin) {
+      const tilt = deg(bin.tilt);
+      return tilt >= bMin - 0.5 && tilt <= bMax + 0.5;
+    });
+    if (!bins.length) {
+      throw new Error("No index orientations. Raise B max or increase the index angle.");
+    }
+    const points = [];
+    let previous = null;
+    const flute = fluteLength(params);
+    const alongTool = flute == null ? (rough ? stepdown : null) : axisBite(params, flute);
+    const useRest = !rough && !!restParams(params);
+    let shells = 0;
+    let restSkipped = 0;
+    bins.forEach(function (bin) {
+      const locked = bin.axis;
+      const bands = flute == null ? [bin.samples] : axialBands(bin.samples, locked, flute);
+      bands.forEach(function (band) {
+        let maxRoom = 0;
+        const shelled = rough || flute != null || useRest;
+        if (shelled) {
+          band.forEach(function (sample) {
+            let room = distanceToStock(sample.point, locked, prepared.stock) - leaveAlong(sample.normal, params);
+            if (useRest) {
+              const rested = applyRest(room, sample.normal, params);
+              if (rested == null) {
+                sample.skip = true;
+                restSkipped += 1;
+                return;
+              }
+              room = rested;
+            }
+            sample.skip = false;
+            sample.room = room;
+            if (room > maxRoom) maxRoom = room;
+          });
+        }
+        const layers = shelled ? shellOffsets(maxRoom, rough && flute == null ? stepdown : (flute == null ? (stepdown > 0 ? stepdown : Math.max(maxRoom, 1e-6)) : alongTool), flute) : [0];
+        layers.forEach(function (extra) {
+          const layer = [];
+          band.forEach(function (sample) {
+            if (sample.skip) return;
+            if (extra > 0 && sample.room + 1e-6 < extra) return;
+            const point = add(sample.point, scale(locked, extra));
+            layer.push({ point: point, normal: sample.normal });
+          });
+          if (layer.length < 2) return;
+          previous = machineIndex(points, layer, locked, params, radius, retract, stepover, previous);
+          shells += 1;
+        });
+      });
+    });
+    if (!points.some(function (point) { return !point.rapid; })) {
+      if (restSkipped > 0) throw new Error("The rest operation already finished this surface. Nothing is left to cut.");
+      throw new Error("No indexed toolpath. Increase the index angle or add stock around the model.");
+    }
+    const toolpath = finishToolpath(rough ? "auto index roughing" : "auto index finishing", params.toolType || "ball", params, points, 0);
+    toolpath.tcp = true;
+    toolpath.stats.indexes = bins.length;
+    if (rough || (flute != null && shells > 1) || useRest) toolpath.stats.stepdowns = shells;
+    if (flute != null) recordFlute(toolpath, params, alongTool);
+    if (useRest) recordRest(toolpath, params, restSkipped);
+    return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+  }
+
+  function prependZClear(mesh, params, toolpath) {
+    if (!params || params.zClear !== true) return toolpath;
+    const clearance = Number(params.clearance) > 0 ? Number(params.clearance) : Number(params.retract);
+    const indexed = toolpath.strategy && toolpath.strategy.indexOf("index") !== -1;
+    const flute = fluteLength(params);
+    let layers;
+    try {
+      layers = generateRough(mesh, Object.assign({}, params, {
+        clearance: clearance > 0 ? clearance : 8,
+        zClear: false,
+        depthLimit: indexed && flute != null ? flute : undefined
+      }));
+    } catch (error) {
+      if (error && error.message && error.message.indexOf("No roughing levels") === 0) return toolpath;
+      throw error;
+    }
+    const points = layers.points.concat(toolpath.points);
+    toolpath.points = points;
+    if (!toolpath.stats) toolpath.stats = {};
+    toolpath.stats.stepdowns = layers.stats.stepdowns;
+    toolpath.stats.zClear = layers.stats.stepdowns;
+    if (layers.stats && layers.stats.gougesAvoided) {
+      toolpath.stats.gougesAvoided = (toolpath.stats.gougesAvoided || 0) + layers.stats.gougesAvoided;
+    }
+    toolpath.stats.points = points.filter(function (point) { return !point.rapid; }).length;
+    toolpath.stats.rapids = points.length - toolpath.stats.points;
+    toolpath.stats.length = pathLength(points);
+    return toolpath;
+  }
+
+  function generateRough(mesh, params) {
+    if (!mesh || typeof mesh.raycast !== "function") {
+      throw new Error("Load an STL model first.");
+    }
+    const stepover = params.stepover;
+    const spacing = params.pointSpacing;
+    const stepdown = params.stepdown;
+    const flute = fluteLength(params);
+    const bite = flute == null ? stepdown : Math.min(stepdown, flute);
+    const clearance = params.clearance;
+    const toolRadius = params.toolDiameter / 2;
+    const plunge = Number.isFinite(params.plunge) ? params.plunge : params.feed;
+    requirePositive(stepover, "Stepover");
+    requirePositive(spacing, "Point spacing");
+    requirePositive(stepdown, "Stepdown");
+    requirePositive(clearance, "Clearance");
+    requirePositive(params.toolDiameter, "Tool diameter");
+    requirePositive(params.feed, "Feed");
+    requirePositive(plunge, "Plunge feed");
+    requirePositive(params.spindle, "Spindle");
+    const prepared = prepare(mesh, params);
+    mesh = prepared.mesh;
+    const stock = prepared.stock;
+    const reach = toolRadius + prepared.radialLeave;
+    const x0 = stock.min[0] + toolRadius;
+    const x1 = stock.max[0] - toolRadius;
+    const y0 = stock.min[1] + toolRadius;
+    const y1 = stock.max[1] - toolRadius;
+    if (x1 <= x0 || y1 <= y0) {
+      throw new Error("Stock is smaller than the tool. Increase the stock or use a smaller tool.");
+    }
+
+    const xCount = Math.max(2, Math.floor((x1 - x0) / spacing) + 1);
+    const yCount = Math.max(2, Math.floor((y1 - y0) / stepover) + 1);
+    const columns = [];
+    let deepest = Infinity;
+    for (let row = 0; row < yCount; row += 1) {
+      const y = y0 + (yCount === 1 ? 0 : (row / (yCount - 1)) * (y1 - y0));
+      const rowPoints = [];
+      for (let col = 0; col < xCount; col += 1) {
+        const x = x0 + (xCount === 1 ? 0 : (col / (xCount - 1)) * (x1 - x0));
+        let floor = floorAt(mesh, x, y, reach, prepared, stock);
+        if (stock.shape === "round") {
+          const stockRadius = (stock.max[0] - stock.min[0]) / 2 - toolRadius;
+          const stockCenterX = (stock.min[0] + stock.max[0]) / 2;
+          const stockCenterY = (stock.min[1] + stock.max[1]) / 2;
+          if (Math.hypot(x - stockCenterX, y - stockCenterY) > stockRadius) floor = Infinity;
+        }
+        rowPoints.push({ x: x, y: y, floor: floor });
+        deepest = Math.min(deepest, rowPoints[rowPoints.length - 1].floor);
+      }
+      columns.push(rowPoints);
+    }
+
+    // depthLimit caps a vertical opening pass, used when auto-index will
+    // rotate B and take the deeper side stock within the flute length.
+    const depthLimit = Number(params.depthLimit);
+    const limitFloor = Number.isFinite(depthLimit) && depthLimit > 0 ? stock.max[2] - depthLimit : -Infinity;
+    const levels = [];
+    let plane = stock.max[2];
+    while (plane > deepest + 1e-6 && plane > limitFloor + 1e-6) {
+      let next = plane - bite;
+      if (next < deepest) next = deepest;
+      if (next < limitFloor) next = limitFloor;
+      if (next >= plane - 1e-6) break;
+      levels.push(next);
+      plane = next;
+    }
+    if (!levels.length) {
+      throw new Error("No roughing levels. The stock does not extend above the stock-to-leave floor.");
+    }
+
+    const points = [];
+    function push3(x, y, z, rapid, feed) {
+      points.push({
+        x: x, y: y, z: z,
+        i: 0, j: 0, k: 1, b: 0, c: 0,
+        rapid: rapid, feed: feed, contact: [x, y, z]
+      });
+    }
+
+    levels.forEach(function (level) {
+      for (let row = 0; row < columns.length; row += 1) {
+        const forward = row % 2 === 0;
+        const source = columns[row];
+        const hits = [];
+        for (let col = 0; col < source.length; col += 1) {
+          const sample = source[forward ? col : source.length - 1 - col];
+          if (sample.floor <= level + 1e-4) hits.push(sample);
+          else hits.push(null);
+        }
+        let segment = [];
+        function cutLayer(from) {
+          for (let i = from; i < segment.length; i += 1) {
+            push3(segment[i].x, segment[i].y, level, false, params.feed);
+          }
+        }
+        // Ramp in over the start of the row, then cut the row once. Ramping
+        // the whole row and cutting it back leaves a long back-and-forth.
+        function pushRamp(fromZ) {
+          const last = segment.length - 1;
+          const rampTo = Math.min(last, Math.max(1, Math.round(segment.length * 0.25)));
+          for (let i = 0; i <= rampTo; i += 1) {
+            const along = rampTo === 0 ? 1 : i / rampTo;
+            push3(segment[i].x, segment[i].y, fromZ + (level - fromZ) * along, false, plunge);
+          }
+          for (let i = rampTo + 1; i <= last; i += 1) {
+            push3(segment[i].x, segment[i].y, level, false, params.feed);
+          }
+        }
+        function flush() {
+          if (segment.length < 2) {
+            segment = [];
+            return;
+          }
+          const previous = points[points.length - 1];
+          const gap = previous ? Math.hypot(segment[0].x - previous.x, segment[0].y - previous.y, level - previous.z) : Infinity;
+          const dropping = previous && previous.z > level + 1e-4;
+          const choice = previous && !dropping ? linkChoice(gap, params) : "retract";
+          if (choice === "stay") {
+            push3(segment[0].x, segment[0].y, level, false, params.feed);
+            cutLayer(1);
+          } else if (choice === "link") {
+            const z = Math.min(stock.max[2] + clearance, level + linkLift(params));
+            push3(previous.x, previous.y, z, false, params.feed);
+            push3(segment[0].x, segment[0].y, z, false, params.feed);
+            push3(segment[1].x, segment[1].y, level, false, plunge);
+            cutLayer(2);
+          } else {
+            const safeZ = stock.max[2] + clearance;
+            if (previous && previous.z < safeZ - 1e-6) push3(previous.x, previous.y, safeZ, true);
+            push3(segment[0].x, segment[0].y, safeZ, true);
+            const engageZ = Math.min(safeZ, level + bite);
+            if (engageZ < safeZ - 1e-6) push3(segment[0].x, segment[0].y, engageZ, true);
+            if (engageZ > level + 1e-6) pushRamp(engageZ);
+            else {
+              push3(segment[0].x, segment[0].y, level, false, params.feed);
+              cutLayer(1);
+            }
+          }
+          segment = [];
+        }
+        hits.forEach(function (hit) {
+          if (!hit) {
+            flush();
+            return;
+          }
+          segment.push(hit);
+        });
+        flush();
+      }
+    });
+
+    if (!points.some(function (point) { return !point.rapid; })) {
+      throw new Error("No roughing toolpath. Lower the stock to leave or raise the stock.");
+    }
+    const toolpath = finishToolpath("roughing, Z layers", "flat", params, points, 0);
+    toolpath.tcp = false;
+    toolpath.stats.stepdowns = levels.length;
+    recordFlute(toolpath, params, bite);
+    return avoidModel(mesh, withSetup(toolpath, prepared, params), params);
+  }
+
+  function floorAt(mesh, x, y, reach, prepared, stock) {
+    const offsets = [
+      [0, 0], [1, 0], [-1, 0], [0, 1], [0, -1],
+      [0.707, 0.707], [0.707, -0.707], [-0.707, 0.707], [-0.707, -0.707]
+    ];
+    let highest = null;
+    offsets.forEach(function (offset) {
+      const hit = mesh.raycast(x + offset[0] * reach, y + offset[1] * reach);
+      if (hit && (highest === null || hit.z > highest)) highest = hit.z;
+    });
+    if (highest === null) return stock.min[2];
+    return highest + prepared.axialLeave;
+  }
+
+  function closestOnTriangle(point, tri) {
+    const ab = sub(tri.b, tri.a);
+    const ac = sub(tri.c, tri.a);
+    const ap = sub(point, tri.a);
+    const d1 = dot(ab, ap);
+    const d2 = dot(ac, ap);
+    if (d1 <= 0 && d2 <= 0) return tri.a.slice();
+    const bp = sub(point, tri.b);
+    const d3 = dot(ab, bp);
+    const d4 = dot(ac, bp);
+    if (d3 >= 0 && d4 <= d3) return tri.b.slice();
+    const vc = d1 * d4 - d3 * d2;
+    if (vc <= 0 && d1 >= 0 && d3 <= 0) {
+      const v = d1 / (d1 - d3);
+      return add(tri.a, scale(ab, v));
+    }
+    const cp = sub(point, tri.c);
+    const d5 = dot(ab, cp);
+    const d6 = dot(ac, cp);
+    if (d6 >= 0 && d5 <= d6) return tri.c.slice();
+    const vb = d5 * d2 - d1 * d6;
+    if (vb <= 0 && d2 >= 0 && d6 <= 0) {
+      const w = d2 / (d2 - d6);
+      return add(tri.a, scale(ac, w));
+    }
+    const va = d3 * d6 - d5 * d4;
+    if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
+      const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+      return add(tri.b, scale(sub(tri.c, tri.b), w));
+    }
+    const denom = 1 / (va + vb + vc);
+    const v = vb * denom;
+    const w = vc * denom;
+    return add(tri.a, add(scale(ab, v), scale(ac, w)));
+  }
+
+  function pointInTriangle(point, tri) {
+    const closest = closestOnTriangle(point, tri);
+    return len(sub(closest, point)) < 1e-4;
+  }
+
+  // True when the cutter body crosses the model. Touching the cutting surface is allowed.
+  // The holder above the flute is not part of this check.
+  // One or two local grid queries and one closest-point test per triangle. Sampling
+  // every edge of every triangle made generation stall on a real STL.
+  function toolGouges(mesh, tip, axis, params) {
+    if (!mesh || typeof mesh.trianglesNear !== "function") return false;
+    const toolAxis = norm(axis) || [0, 0, 1];
+    const radius = Number(params.toolDiameter) / 2;
+    if (!(radius > 0)) return false;
+    const type = params.toolType || "flat";
+    const flute = fluteLength(params) || Math.max(radius * 2, 1);
+    const allow = Math.max(0.08, radius * 0.02);
+    const tipR = tipRadius(params);
+    const ball = type === "ball" || type === "taperball" || type === "bull";
+    const ballRadius = type === "bull" ? Math.max(tipR, 0.05) : (type === "taperball" ? radius : (type === "taper" ? Math.max(tipR, 0.05) : radius));
+    const ballCenter = ball ? add(tip, scale(toolAxis, ballRadius)) : tip;
+    const bounds = mesh.bounds;
+    if (bounds) {
+      if (toolAxis[2] > 0.98 && tip[2] > bounds.max[2] + allow) return false;
+      const far = add(tip, scale(toolAxis, flute));
+      const pad = radius + allow;
+      if (Math.max(tip[0], far[0]) + pad < bounds.min[0] || Math.min(tip[0], far[0]) - pad > bounds.max[0] ||
+          Math.max(tip[1], far[1]) + pad < bounds.min[1] || Math.min(tip[1], far[1]) - pad > bounds.max[1] ||
+          Math.max(tip[2], far[2]) + pad < bounds.min[2] || Math.min(tip[2], far[2]) - pad > bounds.max[2]) {
+        return false;
+      }
+    }
+
+    function radialAt(point) {
+      const rel = sub(point, tip);
+      const axial = dot(rel, toolAxis);
+      const radial2 = Math.max(0, dot(rel, rel) - axial * axial);
+      return { axial: axial, radial: Math.sqrt(radial2) };
+    }
+
+    function limitRadius(axial) {
+      if (type === "taper" || type === "taperball" || type === "chamfer") {
+        const angle = Math.tan(rad(Number(params.taperAngle) || 0));
+        const base = type === "taperball" ? radius : Math.max(tipR, 0.05);
+        return Math.max(0.05, base + Math.max(0, axial) * angle);
+      }
+      return radius;
+    }
+
+    function inShank(place) {
+      const limit = limitRadius(place.axial) - allow;
+      if (!(limit > 0)) return false;
+      const shankStart = ball ? ballRadius + allow : allow;
+      return place.axial > shankStart && place.axial < flute + allow && place.radial < limit;
+    }
+
+    const box = radius + allow + 0.5;
+    const near = mesh.trianglesNear(
+      [tip[0] - box, tip[1] - box, tip[2] - box],
+      [tip[0] + box, tip[1] + box, tip[2] + box]
+    );
+    const discRadius = type === "bull"
+      ? Math.max(0, radius - ballRadius)
+      : (type === "taper" || type === "chamfer" ? Math.max(tipR, 0) : (ball ? 0 : radius));
+    const checkDisc = discRadius > allow;
+
+    function hitsTip(tri) {
+      if (ball) {
+        const closestBall = closestOnTriangle(ballCenter, tri);
+        if (len(sub(closestBall, ballCenter)) < ballRadius - allow) return true;
+      }
+      const closestTip = closestOnTriangle(tip, tri);
+      const place = radialAt(closestTip);
+      if (inShank(place)) return true;
+      if (checkDisc && place.radial <= discRadius + allow) {
+        const normal = tri.n || norm(cross(sub(tri.b, tri.a), sub(tri.c, tri.a))) || [0, 0, 1];
+        const outside = dot(sub(tip, closestTip), normal);
+        const cosine = Math.max(-1, Math.min(1, dot(normal, toolAxis)));
+        const sine = Math.sqrt(Math.max(0, 1 - cosine * cosine));
+        if (outside < discRadius * sine - allow) return true;
+      }
+      return false;
+    }
+
+    for (let t = 0; t < near.length; t += 1) {
+      if (hitsTip(near[t])) return true;
+    }
+    if (flute <= box * 2) return false;
+    const shankFrom = add(tip, scale(toolAxis, box * 2));
+    const shankTo = add(tip, scale(toolAxis, flute));
+    const upper = mesh.trianglesNear(
+      [
+        Math.min(shankFrom[0], shankTo[0]) - box,
+        Math.min(shankFrom[1], shankTo[1]) - box,
+        Math.min(shankFrom[2], shankTo[2]) - box
+      ],
+      [
+        Math.max(shankFrom[0], shankTo[0]) + box,
+        Math.max(shankFrom[1], shankTo[1]) + box,
+        Math.max(shankFrom[2], shankTo[2]) + box
+      ]
+    );
+    const shankPoint = add(tip, scale(toolAxis, flute * 0.5));
+    for (let t = 0; t < upper.length; t += 1) {
+      const tri = upper[t];
+      if (inShank(radialAt(tri.a)) || inShank(radialAt(tri.b)) || inShank(radialAt(tri.c))) return true;
+      if (inShank(radialAt(closestOnTriangle(shankPoint, tri)))) return true;
+    }
+    return false;
+  }
+
+  function pushOffModel(mesh, tip, axis, params) {
+    const toolAxis = norm(axis) || [0, 0, 1];
+    if (!toolGouges(mesh, tip, toolAxis, params)) return 0;
+    const flute = fluteLength(params) || Number(params.toolDiameter) || 8;
+    const limit = Math.max(Number(params.retract) || 0, Number(params.clearance) || 0, flute, 8);
+    if (toolGouges(mesh, add(tip, scale(toolAxis, limit)), toolAxis, params)) return null;
+    let low = 0;
+    let high = limit;
+    for (let step = 0; step < 6; step += 1) {
+      const mid = (low + high) / 2;
+      if (toolGouges(mesh, add(tip, scale(toolAxis, mid)), toolAxis, params)) low = mid;
+      else high = mid;
+    }
+    return high;
+  }
+
+  function avoidModel(mesh, toolpath, params) {
+    if (!toolpath || !toolpath.points || !mesh || typeof mesh.trianglesNear !== "function") return toolpath;
+    const toolParams = Object.assign({}, params || {}, {
+      toolType: (params && params.toolType) || (toolpath.tool && toolpath.tool.type) || "flat",
+      toolDiameter: (params && params.toolDiameter) || (toolpath.tool && toolpath.tool.diameter) || 0,
+      flute: (params && params.flute) || (toolpath.tool && toolpath.tool.flute) || 0,
+      taperAngle: (params && params.taperAngle) || (toolpath.tool && toolpath.tool.taperAngle) || 0,
+      cornerRadius: params && params.cornerRadius,
+      tipDiameter: params && params.tipDiameter
+    });
+    let moved = 0;
+    let dropped = 0;
+    const kept = [];
+    toolpath.points.forEach(function (point) {
+      if (point.checked) {
+        kept.push(point);
+        return;
+      }
+      const axis = norm([point.i || 0, point.j || 0, point.k == null ? 1 : point.k]) || [0, 0, 1];
+      const tip = [point.x, point.y, point.z];
+      const push = pushOffModel(mesh, tip, axis, toolParams);
+      if (push == null) {
+        dropped += 1;
+        return;
+      }
+      if (push > 0.05) {
+        moved += 1;
+        kept.push(Object.assign({}, point, {
+          x: tip[0] + axis[0] * push,
+          y: tip[1] + axis[1] * push,
+          z: tip[2] + axis[2] * push
+        }));
+        return;
+      }
+      kept.push(point);
+    });
+    const guarded = [];
+    kept.forEach(function (point) {
+      const previous = guarded[guarded.length - 1];
+      if (!previous || point.rapid || previous.rapid || (point.checked && previous.checked)) {
+        guarded.push(point);
+        return;
+      }
+      const length = Math.hypot(point.x - previous.x, point.y - previous.y, point.z - previous.z);
+      const steps = Math.min(8, Math.max(1, Math.ceil(length / Math.max(Number(toolParams.toolDiameter) || 1, 1))));
+      let hits = false;
+      for (let step = 1; step < steps; step += 1) {
+        const mix = step / steps;
+        const tip = [
+          previous.x + (point.x - previous.x) * mix,
+          previous.y + (point.y - previous.y) * mix,
+          previous.z + (point.z - previous.z) * mix
+        ];
+        const axis = norm([
+          previous.i + (point.i - previous.i) * mix,
+          previous.j + (point.j - previous.j) * mix,
+          previous.k + (point.k - previous.k) * mix
+        ]) || [0, 0, 1];
+        if (toolGouges(mesh, tip, axis, toolParams)) {
+          hits = true;
+          break;
+        }
+      }
+      if (!hits) {
+        guarded.push(point);
+        return;
+      }
+      const fromAxis = norm([previous.i || 0, previous.j || 0, previous.k == null ? 1 : previous.k]) || [0, 0, 1];
+      const toAxis = norm([point.i || 0, point.j || 0, point.k == null ? 1 : point.k]) || [0, 0, 1];
+      let lift = Math.max(Number(toolParams.retract) || 0, Number(toolParams.clearance) || 0, 8);
+      const stock = toolpath.stock;
+      if (stock && stock.max && fromAxis[2] > 0.2 && toAxis[2] > 0.2) {
+        const safeZ = stock.max[2] + Math.max(Number(toolParams.clearance) || 0, 1);
+        lift = Math.max(lift, (safeZ - previous.z) / fromAxis[2], (safeZ - point.z) / toAxis[2], 0);
+      } else {
+        const height = stock && stock.max ? stock.max[2] - stock.min[2] : 0;
+        lift = Math.max(lift, height, Number(toolParams.flute) || 0);
+      }
+      guarded.push({
+        x: previous.x + fromAxis[0] * lift,
+        y: previous.y + fromAxis[1] * lift,
+        z: previous.z + fromAxis[2] * lift,
+        i: fromAxis[0], j: fromAxis[1], k: fromAxis[2],
+        b: previous.b, c: previous.c, rapid: true
+      });
+      guarded.push({
+        x: point.x + toAxis[0] * lift,
+        y: point.y + toAxis[1] * lift,
+        z: point.z + toAxis[2] * lift,
+        i: toAxis[0], j: toAxis[1], k: toAxis[2],
+        b: point.b, c: point.c, rapid: true
+      });
+      guarded.push(point);
+      moved += 1;
+    });
+    if (!guarded.some(function (point) { return !point.rapid; })) {
+      throw new Error("The tool cannot reach this surface without going through the model.");
+    }
+    guarded.forEach(function (point) { point.checked = true; });
+    toolpath.points = guarded;
+    if (toolpath.stats) {
+      const cuts = guarded.filter(function (point) { return !point.rapid; });
+      toolpath.stats.points = cuts.length;
+      toolpath.stats.rapids = guarded.length - cuts.length;
+      toolpath.stats.length = pathLength(guarded);
+      toolpath.stats.gougesAvoided = (toolpath.stats.gougesAvoided || 0) + moved + dropped;
+    }
+    return toolpath;
+  }
+
+  function withSetup(toolpath, prepared, params) {
+    toolpath.modelName = params.modelName || "model";
+    toolpath.stock = prepared.stock;
+    toolpath.origin = prepared.origin;
+    toolpath.modelBounds = prepared.model;
+    toolpath.leave = { radial: prepared.radialLeave, axial: prepared.axialLeave };
+    toolpath.pivot = [
+      Number(params.pivotX) || 0,
+      Number(params.pivotY) || 0,
+      Number(params.pivotZ) || 0
+    ];
+    toolpath.modelCenterBottom = [
+      (prepared.model.min[0] + prepared.model.max[0]) / 2,
+      (prepared.model.min[1] + prepared.model.max[1]) / 2,
+      prepared.model.min[2]
+    ];
+    if (params && params.cutUnder === true && toolpath.stats) toolpath.stats.cutUnder = true;
+    return toolpath;
+  }
+
+  function pathLength(points) {
+    let total = 0;
+    for (let i = 1; i < points.length; i += 1) {
+      if (points[i].rapid || points[i - 1].rapid) continue;
+      total += Math.hypot(
+        points[i].x - points[i - 1].x,
+        points[i].y - points[i - 1].y,
+        points[i].z - points[i - 1].z
+      );
+    }
+    return total;
+  }
+
+  function finishToolpath(strategy, toolType, params, points, singularities) {
+    const cuts = points.filter(function (point) { return !point.rapid; });
+    const range = function (key) {
+      const values = cuts.map(function (point) { return point[key]; });
+      return { min: Math.min.apply(null, values), max: Math.max.apply(null, values) };
+    };
+    return {
+      strategy: strategy,
+      tool: {
+        type: toolType,
+        diameter: params.toolDiameter,
+        number: params.toolNumber || 1,
+        flute: fluteLength(params),
+        taperAngle: Number(params.taperAngle) > 0 ? Number(params.taperAngle) : 0
+      },
+      feed: params.feed,
+      spindle: params.spindle,
+      points: points,
+      stats: {
+        points: cuts.length,
+        rapids: points.length - cuts.length,
+        length: pathLength(points),
+        b: range("b"),
+        c: range("c"),
+        singularities: singularities,
+        axisSwing: axisSwing(points)
+      }
+    };
+  }
+
+  function axisSwing(points) {
+    let maxTurn = 0;
+    let previous = null;
+    points.forEach(function (point) {
+      if (point.rapid) {
+        previous = null;
+        return;
+      }
+      if (previous) {
+        const cosine = Math.max(-1, Math.min(1, previous.i * point.i + previous.j * point.j + previous.k * point.k));
+        maxTurn = Math.max(maxTurn, deg(Math.acos(cosine)));
+      }
+      previous = point;
+    });
+    return maxTurn;
+  }
+
+  function fmt(value) {
+    return (Math.round(value * 1000) / 1000).toFixed(3);
+  }
+
+  function toGcode(toolpath) {
+    const tool = toolpath.tool;
+    const lines = [
+      "(independent " + toolpath.strategy + " of " + (toolpath.modelName || "model") + ")",
+      "(BC machine, TCP, tool tip in workpiece coordinates)",
+      "(X Y Z linear, B about Y, C about Z, spindle machine +Z)",
+      "(tool " + tool.type + " D" + fmt(tool.diameter) + ")"
+    ];
+    if (tool.taperAngle) {
+      lines.push("(taper half-angle " + fmt(tool.taperAngle) + " deg)");
+    }
+    if (toolpath.stats && toolpath.stats.flute) {
+      lines.push("(flute length " + fmt(toolpath.stats.flute) + " mm, max depth of cut " + fmt(toolpath.stats.depthOfCut) + " mm)");
+    }
+    if (toolpath.stats && toolpath.stats.restFrom) {
+      lines.push("(rest from " + toolpath.stats.restFrom + ")");
+    }
+    if (toolpath.stats && toolpath.stats.zClear) {
+      lines.push("(Z layers cleared first, " + toolpath.stats.zClear + " stepdowns)");
+    }
+    if (toolpath.stats && toolpath.stats.cutUnder) {
+      lines.push("(machines under the model)");
+    }
+    lines.push(
+      "(WCS origin in model coordinates X" + fmt(toolpath.origin[0]) + " Y" + fmt(toolpath.origin[1]) + " Z" + fmt(toolpath.origin[2]) + ")",
+    );
+    const pivot = toolpath.pivot || [0, 0, 0];
+    if (Math.abs(pivot[0]) > 1e-9 || Math.abs(pivot[1]) > 1e-9 || Math.abs(pivot[2]) > 1e-9) {
+      const bottom = toolpath.modelCenterBottom || [0, 0, 0];
+      const at90 = pivotPoint(bottom, pivot, 90, 0);
+      lines.push("(trunnion center in WCS at B0 C0 X" + fmt(pivot[0]) + " Y" + fmt(pivot[1]) + " Z" + fmt(pivot[2]) + ")");
+      lines.push("(model center bottom at B90 C0 X" + fmt(at90[0]) + " Y" + fmt(at90[1]) + " Z" + fmt(at90[2]) + ")");
+    }
+    lines.push(
+      "(stock min X" + fmt(toolpath.stock.min[0]) + " Y" + fmt(toolpath.stock.min[1]) + " Z" + fmt(toolpath.stock.min[2]) +
+        " max X" + fmt(toolpath.stock.max[0]) + " Y" + fmt(toolpath.stock.max[1]) + " Z" + fmt(toolpath.stock.max[2]) + ")",
+      "(stock to leave radial " + fmt(toolpath.leave.radial) + " axial " + fmt(toolpath.leave.axial) + ")",
+      "G21",
+      "G90",
+      "G17",
+      "G54",
+      "T" + tool.number + " M6",
+      "S" + Math.round(toolpath.spindle) + " M3",
+      (toolpath.tcp ? "G43.4 H" : "G43 H") + tool.number
+    );
+    toolpath.points.forEach(function (point) {
+      if (point.index) lines.push("(index B" + fmt(point.b) + " C" + fmt(point.c) + ")");
+      const word = point.rapid ? "G0" : "G1";
+      const feed = point.rapid ? "" : " F" + fmt(point.feed || toolpath.feed);
+      lines.push(
+        word +
+        " X" + fmt(point.x) +
+        " Y" + fmt(point.y) +
+        " Z" + fmt(point.z) +
+        " B" + fmt(point.b) +
+        " C" + fmt(point.c) +
+        feed
+      );
+    });
+    lines.push("G49");
+    lines.push("M5");
+    lines.push("M30");
+    return lines.join("\n") + "\n";
+  }
+
+  function operationSection(program) {
+    const lines = String(program || "").trim().split(/\r?\n/);
+    const start = lines.findIndex(function (line) { return /^T\d+\s+M6/.test(line); });
+    if (start < 0) throw new Error("A toolpath is missing its tool change.");
+    const body = [];
+    for (let i = start; i < lines.length; i += 1) {
+      if (lines[i] === "M30") break;
+      body.push(lines[i]);
+    }
+    if (!body.length) throw new Error("A toolpath has no moves to combine.");
+    return body;
+  }
+
+  // One program for several operations. Each keeps its own tool change.
+  function combinePrograms(programs, projectName) {
+    if (!programs || !programs.length) throw new Error("Generate a toolpath before exporting.");
+    const lines = [
+      "(combined " + (projectName || "project") + ")",
+      "(BC machine, TCP, tool tip in workpiece coordinates)",
+      "(X Y Z linear, B about Y, C about Z, spindle machine +Z)",
+      "(operations are posted in list order, with a tool change before each one)",
+      "G21",
+      "G90",
+      "G17",
+      "G54"
+    ];
+    programs.forEach(function (program, index) {
+      lines.push("(operation " + (index + 1) + ")");
+      operationSection(program).forEach(function (line) { lines.push(line); });
+    });
+    lines.push("M30");
+    return lines.join("\n") + "\n";
+  }
+
+  function subtractSpan(spans, z0, z1) {
+    if (!(z1 > z0)) return spans;
+    const next = [];
+    spans.forEach(function (span) {
+      if (z1 <= span[0] || z0 >= span[1]) {
+        next.push(span);
+        return;
+      }
+      if (z0 > span[0]) next.push([span[0], Math.min(span[1], z0)]);
+      if (z1 < span[1]) next.push([Math.max(span[0], z1), span[1]]);
+    });
+    return next.filter(function (span) { return span[1] - span[0] > 1e-3; });
+  }
+
+  function makeStockGrid(stock) {
+    const min = stock.min;
+    const max = stock.max;
+    const span = Math.max(max[0] - min[0], max[1] - min[1], 1);
+    const cells = 72;
+    const nx = Math.max(1, Math.round((max[0] - min[0]) / (span / cells)));
+    const ny = Math.max(1, Math.round((max[1] - min[1]) / (span / cells)));
+    const sizeX = (max[0] - min[0]) / nx;
+    const sizeY = (max[1] - min[1]) / ny;
+    const round = stock.shape === "round";
+    const centerX = (min[0] + max[0]) / 2;
+    const centerY = (min[1] + max[1]) / 2;
+    const limit = (max[0] - min[0]) / 2;
+    const columns = [];
+    for (let j = 0; j < ny; j += 1) {
+      for (let i = 0; i < nx; i += 1) {
+        const x = min[0] + (i + 0.5) * sizeX;
+        const y = min[1] + (j + 0.5) * sizeY;
+        const empty = round && Math.hypot(x - centerX, y - centerY) > limit;
+        columns.push({ x: x, y: y, spans: empty ? [] : [[min[2], max[2]]] });
+      }
+    }
+    return {
+      minX: min[0], minY: min[1], minZ: min[2],
+      maxX: max[0], maxY: max[1], maxZ: max[2],
+      sizeX: sizeX, sizeY: sizeY, cell: Math.max(sizeX, sizeY),
+      nx: nx, ny: ny, columns: columns
+    };
+  }
+
+  function cloneStockGrid(grid) {
+    return {
+      minX: grid.minX, minY: grid.minY, minZ: grid.minZ,
+      maxX: grid.maxX, maxY: grid.maxY, maxZ: grid.maxZ,
+      sizeX: grid.sizeX, sizeY: grid.sizeY, cell: grid.cell,
+      nx: grid.nx, ny: grid.ny,
+      columns: grid.columns.map(function (column) {
+        return {
+          x: column.x,
+          y: column.y,
+          spans: column.spans.map(function (span) { return [span[0], span[1]]; })
+        };
+      })
+    };
+  }
+
+  // Z interval where a vertical column at (x, y) passes through the tool cylinder.
+  function cylinderInterval(tip, axis, radius, length, x, y) {
+    const dx = x - tip[0];
+    const dy = y - tip[1];
+    const ax = axis[0];
+    const ay = axis[1];
+    const az = axis[2];
+    const flat = ax * ax + ay * ay;
+    if (flat < 1e-6) {
+      if (Math.hypot(dx, dy) > radius) return null;
+      const z0 = tip[2];
+      const z1 = tip[2] + az * length;
+      return [Math.min(z0, z1), Math.max(z0, z1)];
+    }
+    const crossZ = dx * ay - dy * ax;
+    const linear = -2 * (dy * az * ay + ax * dx * az);
+    const constant = dy * dy * az * az + dx * dx * az * az + crossZ * crossZ;
+    const disc = linear * linear - 4 * flat * (constant - radius * radius);
+    if (disc < 0) return null;
+    const root = Math.sqrt(disc);
+    const dz0 = (-linear - root) / (2 * flat);
+    const dz1 = (-linear + root) / (2 * flat);
+    const low = Math.min(dz0, dz1);
+    const high = Math.max(dz0, dz1);
+    const base = dx * ax + dy * ay;
+    if (Math.abs(az) <= 1e-3) {
+      if (base < -1e-4 || base > length + 1e-4) return null;
+      return [tip[2] + low, tip[2] + high];
+    }
+    const marks = [low, high, -base / az, (length - base) / az];
+    let zLo = Infinity;
+    let zHi = -Infinity;
+    marks.forEach(function (dz) {
+      if (dz < low - 1e-4 || dz > high + 1e-4) return;
+      const along = base + dz * az;
+      if (along < -1e-3 || along > length + 1e-3) return;
+      const z = tip[2] + dz;
+      if (z < zLo) zLo = z;
+      if (z > zHi) zHi = z;
+    });
+    if (!(zHi > zLo)) return null;
+    return [zLo, zHi];
+  }
+
+  function sphereInterval(center, radius, x, y) {
+    const distance = Math.hypot(x - center[0], y - center[1]);
+    if (distance > radius) return null;
+    const half = Math.sqrt(Math.max(0, radius * radius - distance * distance));
+    return [center[2] - half, center[2] + half];
+  }
+
+  function carvePose(grid, tip, axis, radius, flute, toolType) {
+    const ball = toolType === "ball" || toolType === "taperball";
+    const origin = ball
+      ? [tip[0] + axis[0] * radius, tip[1] + axis[1] * radius, tip[2] + axis[2] * radius]
+      : tip.slice();
+    const shank = ball ? Math.max(0, flute - radius) : flute;
+    const reach = radius + grid.cell;
+    const far = [
+      origin[0] + axis[0] * shank,
+      origin[1] + axis[1] * shank,
+      origin[2] + axis[2] * shank
+    ];
+    const minX = Math.min(tip[0], origin[0], far[0]) - reach;
+    const maxX = Math.max(tip[0], origin[0], far[0]) + reach;
+    const minY = Math.min(tip[1], origin[1], far[1]) - reach;
+    const maxY = Math.max(tip[1], origin[1], far[1]) + reach;
+    let i0 = Math.floor((minX - grid.minX) / grid.sizeX);
+    let i1 = Math.floor((maxX - grid.minX) / grid.sizeX);
+    let j0 = Math.floor((minY - grid.minY) / grid.sizeY);
+    let j1 = Math.floor((maxY - grid.minY) / grid.sizeY);
+    if (i0 < 0) i0 = 0;
+    if (j0 < 0) j0 = 0;
+    if (i1 >= grid.nx) i1 = grid.nx - 1;
+    if (j1 >= grid.ny) j1 = grid.ny - 1;
+    for (let j = j0; j <= j1; j += 1) {
+      for (let i = i0; i <= i1; i += 1) {
+        const column = grid.columns[j * grid.nx + i];
+        if (!column.spans.length) continue;
+        if (ball) {
+          const sphere = sphereInterval(origin, radius, column.x, column.y);
+          if (sphere) column.spans = subtractSpan(column.spans, sphere[0], sphere[1]);
+        }
+        if (shank > 0) {
+          const cut = cylinderInterval(origin, axis, radius, shank, column.x, column.y);
+          if (cut) column.spans = subtractSpan(column.spans, cut[0], cut[1]);
+        }
+      }
+    }
+  }
+
+  function carveInto(grid, sweep) {
+    const points = sweep.points || [];
+    const until = Number.isFinite(sweep.until) ? sweep.until : points.length - 1;
+    const start = Math.max(1, sweep.from || 1);
+    const radius = Number(sweep.diameter) / 2;
+    const flute = Number(sweep.flute) > 0 ? Number(sweep.flute) : Math.max(radius * 2, 1);
+    const toolType = sweep.toolType || "flat";
+    if (!(radius > 0)) return grid;
+    for (let index = start; index <= until && index < points.length; index += 1) {
+      const end = points[index];
+      const from = points[index - 1];
+      if (!end || end.rapid || !from) continue;
+      const length = Math.hypot(end.x - from.x, end.y - from.y, end.z - from.z);
+      const steps = Math.max(1, Math.ceil(length / Math.max(grid.cell, 0.5)));
+      for (let step = 0; step <= steps; step += 1) {
+        const t = step / steps;
+        const tip = [
+          from.x + (end.x - from.x) * t,
+          from.y + (end.y - from.y) * t,
+          from.z + (end.z - from.z) * t
+        ];
+        const axis = norm([
+          (from.i || 0) + ((end.i || 0) - (from.i || 0)) * t,
+          (from.j || 0) + ((end.j || 0) - (from.j || 0)) * t,
+          (from.k == null ? 1 : from.k) + ((end.k == null ? 1 : end.k) - (from.k == null ? 1 : from.k)) * t
+        ]) || [0, 0, 1];
+        carvePose(grid, tip, axis, radius, flute, toolType);
+      }
+    }
+    return grid;
+  }
+
+  function carveStock(stock, sweeps) {
+    const grid = makeStockGrid(stock);
+    (sweeps || []).forEach(function (sweep) { carveInto(grid, sweep); });
+    return grid;
+  }
+
+  function columnTop(grid, x, y) {
+    let best = null;
+    let bestDistance = Infinity;
+    grid.columns.forEach(function (column) {
+      const distance = Math.hypot(column.x - x, column.y - y);
+      if (distance >= bestDistance) return;
+      bestDistance = distance;
+      let top = null;
+      column.spans.forEach(function (span) {
+        if (top == null || span[1] > top) top = span[1];
+      });
+      best = top;
+    });
+    return best;
+  }
+
+  function copyProjectPoint(point) {
+    if (!point || point.length < 3) throw new Error("A triangle in this project is incomplete.");
+    const copy = [Number(point[0]), Number(point[1]), Number(point[2])];
+    if (!copy.every(Number.isFinite)) throw new Error("A triangle in this project has a bad coordinate.");
+    return copy;
+  }
+
+  function copyProjectTriangle(tri) {
+    const points = tri && tri.a ? [tri.a, tri.b, tri.c] : tri;
+    if (!points || points.length < 3) throw new Error("A triangle in this project is incomplete.");
+    return [copyProjectPoint(points[0]), copyProjectPoint(points[1]), copyProjectPoint(points[2])];
+  }
+
+  function copyOperation(operation, index) {
+    if (!operation || typeof operation !== "object") throw new Error("An operation in this project is incomplete.");
+    const name = String(operation.name || "").trim() || ("Operation " + (index + 1));
+    let setup = {};
+    if (operation.setup && typeof operation.setup === "object") {
+      setup = JSON.parse(JSON.stringify(operation.setup));
+    }
+    return {
+      id: operation.id || ("op-" + index),
+      name: name,
+      mode: String(operation.mode || (setup.mode || "rough")),
+      toolId: operation.toolId || "",
+      toolName: operation.toolName || "",
+      restFrom: typeof operation.restFrom === "string" ? operation.restFrom : "",
+      setup: setup,
+      gcode: typeof operation.gcode === "string" ? operation.gcode : ""
+    };
+  }
+
+  // Plain JSON for one job: the untouched STL triangles plus the setup form.
+  function makeProject(fields) {
+    const name = String(fields && fields.name || "").trim();
+    if (!name) throw new Error("Name the project before saving.");
+    const orientation = fields.orientation || {};
+    const scale = Number(orientation.scale);
+    const turn = Number(orientation.turn);
+    const triangles = Array.isArray(fields.triangles) ? fields.triangles.map(copyProjectTriangle) : [];
+    return {
+      format: "five-axis-cam-project",
+      version: 1,
+      id: fields.id || ("proj-" + Date.now()),
+      name: name,
+      savedAt: fields.savedAt || new Date().toISOString(),
+      modelName: fields.modelName || "",
+      triangles: triangles,
+      orientation: {
+        up: orientation.up || "z",
+        turn: Number.isFinite(turn) ? turn : 0,
+        scale: Number.isFinite(scale) && scale > 0 ? scale : 1
+      },
+      setup: fields.setup || {},
+      toolId: fields.toolId || "",
+      toolName: fields.toolName || "",
+      machineId: fields.machineId || "",
+      machineName: fields.machineName || "",
+      operations: Array.isArray(fields.operations) ? fields.operations.map(copyOperation) : []
+    };
+  }
+
+  function readProject(data) {
+    let project = data;
+    if (typeof data === "string") {
+      try {
+        project = JSON.parse(data);
+      } catch (error) {
+        throw new Error("That file is not a five-axis CAM project.");
+      }
+    }
+    if (!project || project.format !== "five-axis-cam-project" || project.version !== 1) {
+      throw new Error("That file is not a five-axis CAM project.");
+    }
+    return makeProject(project);
+  }
+
+  const api = {
+    add: add,
+    sub: sub,
+    scale: scale,
+    len: len,
+    norm: norm,
+    forwardBC: forwardBC,
+    solveBC: solveBC,
+    tablePoint: tablePoint,
+    pivotPoint: pivotPoint,
+    unwrap: unwrap,
+    describeSetup: describeSetup,
+    panTarget: panTarget,
+    projectView: projectView,
+    viewAxes: viewAxes,
+    poseAt: poseAt,
+    defaultTools: defaultTools,
+    defaultMachines: defaultMachines,
+    generateSurface: generateSurface,
+    generateSimultaneous: generateSimultaneous,
+    generateSimultaneousRough: generateSimultaneousRough,
+    generateIndexed: generateIndexed,
+    generateRough: generateRough,
+    avoidModel: avoidModel,
+    toGcode: toGcode,
+    combinePrograms: combinePrograms,
+    makeStockGrid: makeStockGrid,
+    cloneStockGrid: cloneStockGrid,
+    carveInto: carveInto,
+    carveStock: carveStock,
+    columnTop: columnTop,
+    makeProject: makeProject,
+    readProject: readProject
+  };
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+  }
+  root.FiveAxisCam = api;
+})(typeof globalThis !== "undefined" ? globalThis : this);
