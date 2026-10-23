@@ -1708,9 +1708,60 @@
     return emitAxis(points, previous || last, [last.x, last.y, safeZ], [last.i, last.j, last.k], true, false);
   }
 
+  // Material memory: the stock grid with every emitted pass carved out of
+  // it. A planned cut whose footprint has no stock left above its plane is
+  // air, and air is skipped instead of cut again.
+  function materialAt(grid, x, y, z, pad) {
+    if (!grid) return true;
+    const reach = pad + grid.cell * 0.5;
+    const i0 = Math.max(0, Math.floor((x - reach - grid.minX) / grid.sizeX));
+    const i1 = Math.min(grid.nx - 1, Math.floor((x + reach - grid.minX) / grid.sizeX));
+    const j0 = Math.max(0, Math.floor((y - reach - grid.minY) / grid.sizeY));
+    const j1 = Math.min(grid.ny - 1, Math.floor((y + reach - grid.minY) / grid.sizeY));
+    for (let j = j0; j <= j1; j += 1) {
+      for (let i = i0; i <= i1; i += 1) {
+        const column = grid.columns[j * grid.nx + i];
+        for (let s = 0; s < column.spans.length; s += 1) {
+          if (column.spans[s][1] > z + 0.15) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function carveSweep(grid, slice, params) {
+    if (!grid || slice.length < 2) return;
+    carveInto(grid, {
+      points: slice,
+      from: 1,
+      until: slice.length - 1,
+      diameter: params.toolDiameter,
+      flute: fluteLength(params) || params.toolDiameter,
+      toolType: params.toolType || "flat"
+    });
+  }
+
+  // The vertical opening a tilting rough starts from: the flute-limited
+  // clear the operation asked for, or a full-depth peel when it did not.
+  // Returns null when there is nothing above the floor to open.
+  function openingPass(source, params, clearance) {
+    const flute = fluteLength(params);
+    try {
+      return generateRough(source, Object.assign({}, params, {
+        clearance: clearance > 0 ? clearance : 8,
+        zClear: false,
+        depthLimit: params.zClear === true && flute != null ? flute : undefined
+      }));
+    } catch (error) {
+      if (error && error.message && error.message.indexOf("No roughing levels") === 0) return null;
+      throw error;
+    }
+  }
+
   // Full turns around the stock. Each pass holds one height and one radial
   // stock allowance, so C advances evenly instead of jumping across the part.
-  function appendRotary(points, mesh, stock, params, tilt, bite, clearance) {
+  // `memory` drops whole turns whose ring is already carved away.
+  function appendRotary(points, mesh, stock, params, tilt, bite, clearance, memory) {
     const toolRadius = params.toolDiameter / 2;
     const stand = toolRadius - tipRadius(params) + (Number.isFinite(params.radialLeave) ? params.radialLeave : 0);
     const center = [(stock.min[0] + stock.max[0]) / 2, (stock.min[1] + stock.max[1]) / 2];
@@ -1765,6 +1816,14 @@
           });
         }
         if (loop.length < 8) return;
+        if (memory && !loop.some(function (entry) {
+          return materialAt(memory, entry.tip[0], entry.tip[1], z, toolRadius);
+        })) {
+          // The whole ring at this height is already carved: skip the turn
+          // instead of spending a revolution and a C unwind cutting air.
+          return;
+        }
+        const mark = points.length;
         const first = loop[0];
         if (index === 0) {
           const safeZ = stock.max[2] + clearance;
@@ -1783,6 +1842,7 @@
           }
           previous = emitAxis(points, previous, loop[n].tip, loop[n].axis, false, false, params.feed);
         }
+        carveSweep(memory, points.slice(mark), params);
         turns += 1;
       });
       previous = raiseClear(points, previous, stock, clearance);
@@ -1792,7 +1852,9 @@
 
   // One locked B/C per index step, rastered from that side. The stations
   // together turn a full 360. C changes only on a rapid above the stock.
-  function appendStations(points, mesh, stock, params, tilt, bite, clearance) {
+  // `memory` drops raster cells, rows, and whole stations whose stock was
+  // already carved by the opening pass or an earlier station.
+  function appendStations(points, mesh, stock, params, tilt, bite, clearance, memory) {
     const toolRadius = params.toolDiameter / 2;
     const stand = toolRadius - tipRadius(params) + (Number.isFinite(params.radialLeave) ? params.radialLeave : 0);
     const center = [(stock.min[0] + stock.max[0]) / 2, (stock.min[1] + stock.max[1]) / 2];
@@ -1867,6 +1929,7 @@
         if (depths[depths.length - 1] > 0.05) depths.push(0);
         let entry = true;
         depths.forEach(function (depth) {
+          const mark = points.length;
           const across = entry ? uValues : uValues.slice().reverse();
           const row = [];
           across.forEach(function (u) {
@@ -1877,11 +1940,10 @@
             );
             const profile = at(angle);
             if (!(profile.reach > 0.2) || radius > profile.reach + 0.2 || radius + 1e-4 < profile.inner) return;
-            row.push([
-              center[0] + radial[0] * depth + uHat[0] * u,
-              center[1] + radial[1] * depth + uHat[1] * u,
-              z
-            ]);
+            const cellX = center[0] + radial[0] * depth + uHat[0] * u;
+            const cellY = center[1] + radial[1] * depth + uHat[1] * u;
+            if (memory && !materialAt(memory, cellX, cellY, z, toolRadius)) return;
+            row.push([cellX, cellY, z]);
           });
           if (row.length < 2) return;
           const safeZ = stock.max[2] + clearance;
@@ -1910,6 +1972,7 @@
             previous = emitAxis(points, previous, row[n], axis, false, false, params.feed);
             note(row[n]);
           }
+          carveSweep(memory, points.slice(mark), params);
           entry = false;
         });
         previous = raiseClear(points, previous, stock, clearance);
@@ -1949,13 +2012,19 @@
     const tilt = sideTilt(params);
     if (tilt == null) throw new Error("Machine B max must be greater than B min.");
     const points = [];
+    // Memory of what the opener and each turn already carved, so the rotary
+    // never spends revolutions peeling stock that is already gone.
+    const memory = makeStockGrid(prepared.stock);
     let carried = 0;
-    if (params.zClear !== true) {
-      const vertical = generateRough(source, Object.assign({}, params, { zClear: false, clearance: clearance }));
-      vertical.points.forEach(function (point) { points.push(point); });
-      carried = vertical.stats && vertical.stats.gougesAvoided || 0;
+    let opened = 0;
+    const opener = openingPass(source, params, clearance);
+    if (opener) {
+      opener.points.forEach(function (point) { points.push(point); });
+      carveSweep(memory, opener.points, params);
+      carried = opener.stats && opener.stats.gougesAvoided || 0;
+      opened = opener.stats && opener.stats.stepdowns || 0;
     }
-    const turns = appendRotary(points, mesh, prepared.stock, params, tilt, alongTool, clearance);
+    const turns = appendRotary(points, mesh, prepared.stock, params, tilt, alongTool, clearance, memory);
     if (!points.some(function (point) { return !point.rapid; })) {
       throw new Error("No simultaneous roughing passes. Add stock around the model or reduce the stock to leave.");
     }
@@ -1963,12 +2032,13 @@
     toolpath.tcp = true;
     toolpath.stats.stepdowns = Math.max(turns, 1);
     toolpath.stats.rotary = turns;
+    if (opened && params.zClear === true) toolpath.stats.zClear = opened;
     if (carried) toolpath.stats.gougesAvoided = carried;
     recordFlute(toolpath, params, alongTool);
     toolpath.stats.tiltedPoints = points.filter(function (point) {
       return !point.rapid && point.k < 0.5;
     }).length;
-    return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+    return avoidModel(mesh, withSetup(toolpath, prepared, params), params);
   }
 
   function axisFrame(axis) {
@@ -2175,13 +2245,20 @@
       const tilt = sideTilt(params);
       if (tilt == null) throw new Error("Machine B max must be greater than B min.");
       const points = [];
+      // Memory of the carved stock: the opening pass eats into it first and
+      // every station row after that, so stations skip what is already gone
+      // and a station with nothing left never indexes C at all.
+      const memory = makeStockGrid(prepared.stock);
       let carried = 0;
-      if (params.zClear !== true) {
-        const vertical = generateRough(source, Object.assign({}, params, { zClear: false, clearance: clearance }));
-        vertical.points.forEach(function (point) { points.push(point); });
-        carried = vertical.stats && vertical.stats.gougesAvoided || 0;
+      let opened = 0;
+      const opener = openingPass(source, params, clearance);
+      if (opener) {
+        opener.points.forEach(function (point) { points.push(point); });
+        carveSweep(memory, opener.points, params);
+        carried = opener.stats && opener.stats.gougesAvoided || 0;
+        opened = opener.stats && opener.stats.stepdowns || 0;
       }
-      const stations = appendStations(points, mesh, prepared.stock, params, tilt, alongTool, clearance);
+      const stations = appendStations(points, mesh, prepared.stock, params, tilt, alongTool, clearance, memory);
       if (!points.some(function (point) { return !point.rapid; })) {
         throw new Error("No indexed toolpath. Increase the index angle or add stock around the model.");
       }
@@ -2189,9 +2266,10 @@
       toolpath.tcp = true;
       toolpath.stats.indexes = stations;
       toolpath.stats.stepdowns = stations;
+      if (opened && params.zClear === true) toolpath.stats.zClear = opened;
       if (carried) toolpath.stats.gougesAvoided = carried;
       recordFlute(toolpath, params, alongTool);
-      return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+      return avoidModel(mesh, withSetup(toolpath, prepared, params), params);
     }
     const found = collectAccessible(mesh, spacing, stickout, bMin, bMax);
     found.samples = keepAboveHolder(found.samples, mesh, params, prepared.stock);

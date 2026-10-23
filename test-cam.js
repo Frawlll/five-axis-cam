@@ -1229,6 +1229,36 @@ assert.strictEqual(
   cam.toolGouges(plane, [4, 5, 5], [0, 0, 1], holderParams)
 );
 
+// Memory machining: stations skip stock the vertical opening already took,
+// so the tilted path only covers material that is really there.
+const memoryRough = cam.generateIndexed(tallBox(), Object.assign({}, tallStock, {
+  roughIndex: true,
+  flute: 20,
+  stepdown: 4,
+  pointSpacing: 2,
+  stepover: 4,
+  stockHeight: 80,
+  indexAngle: 30,
+  zClear: true,
+  clearance: 6
+}));
+const memoryCuts = memoryRough.points.filter(function (point) { return !point.rapid; });
+const memoryTilted = memoryCuts.filter(function (point) { return point.k < 0.9; });
+const openFloor = 80 - 20;
+const airTilted = memoryTilted.filter(function (point) { return point.z > openFloor + 0.5; });
+assert.ok(memoryTilted.length > 50, "the sides below the opened floor should still be carved");
+airTilted.forEach(function (point) {
+  // Above the opened floor the only honest work is at the stock skin:
+  // corner slivers the raster cannot reach, and the wall scallops a cylinder
+  // leaves between raster rows. The opened interior must be untouched.
+  const wall = Math.min(point.x + 10, 30 - point.x, point.y + 10, 30 - point.y);
+  assert.ok(wall < 7, "tilted cut above the opened floor at " + point.x.toFixed(1) + "," + point.y.toFixed(1) +
+    " should sit on the stock skin, not in the opened interior");
+});
+assert.ok(airTilted.length < memoryTilted.length * 0.3,
+  "memory machining should drop tilted passes into already-opened stock, " +
+  airTilted.length + " of " + memoryTilted.length + " remain");
+
 // Fixture: the chuck under the stock is part of the collision world.
 const chuck = { radius: 30, top: 0, bottom: -80, cx: 0, cy: 0 };
 const chuckParams = { toolType: "flat", toolDiameter: 6, flute: 10, stickout: 30, holderDiameter: 20, fixtureDiameter: 60, fixtureTop: 0 };

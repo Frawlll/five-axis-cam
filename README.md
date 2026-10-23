@@ -63,6 +63,15 @@ length set to the depth you can safely open from the top: the vertical pass
 opens only that much, then B indexes (up to your machine's B max) and the
 sides are carved horizontally, clear of the chuck.
 
+### Material memory (no air cutting)
+
+Roughing keeps a running stock grid of what has already been carved: the
+vertical opening eats into it first, every emitted side pass eats into it as
+it goes, and any planned pass whose footprint holds no stock above its cut
+plane is skipped. Stations that would only cut air never index C at all.
+On a tall part in a chuck this typically removes ~90% of the side-pass
+travel compared to blind full-ring machining.
+
 ## Backup
 
 The state before the redesign is the first git commit:
