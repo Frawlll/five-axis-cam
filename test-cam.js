@@ -675,18 +675,49 @@ const roughFlute = cam.generateRough(plate, {
   origin: "model-min",
   modelName: "plate.stl"
 });
+// Bulk stock removal is not flute-limited: the stepdown governs the layer,
+// and the flute flag only records that the stepdown exceeds it. The layer
+// still cuts flat: any descending cut move is a pure vertical plunge.
 assert.strictEqual(roughFlute.stats.fluteLimited, true);
-nearly(roughFlute.stats.depthOfCut, 4, 1e-9);
-assertWithinFlute(roughFlute, 4);
+nearly(roughFlute.stats.depthOfCut, 10, 1e-9);
+(function () {
+  const gaps = [];
+  const levelsList = cutLevels(roughFlute);
+  for (let i = 1; i < levelsList.length; i += 1) {
+    gaps.push(levelsList[i - 1] - levelsList[i]);
+  }
+  gaps.forEach(function (gap) {
+    assert.ok(gap <= 10.05, "a layer should cut one stepdown, gap " + gap.toFixed(2));
+  });
+})();
+roughFlute.points.forEach(function (point, index) {
+  if (!index || point.rapid) return;
+  const before = roughFlute.points[index - 1];
+  if (before.rapid || point.z >= before.z - 1e-6) return;
+  assert.ok(Math.abs(point.x - before.x) < 1e-6 && Math.abs(point.y - before.y) < 1e-6,
+    "a Z descent at " + point.x.toFixed(1) + "," + point.y.toFixed(1) + " must be a plunge, not a sloped pass");
+});
 
 const rough5Flute = cam.generateSimultaneousRough(plate, Object.assign({}, tallStock, { flute: 5, stepdown: 20 }));
 assert.strictEqual(rough5Flute.stats.fluteLimited, true);
-nearly(rough5Flute.stats.depthOfCut, 5, 1e-9);
-assertWithinFlute(rough5Flute, 5);
+nearly(rough5Flute.stats.depthOfCut, 20, 1e-9);
+(function () {
+  const levelsList = cutLevels(rough5Flute);
+  for (let i = 1; i < levelsList.length; i += 1) {
+    assert.ok(levelsList[i - 1] - levelsList[i] <= 20.05,
+      "a layer should cut one stepdown, gap " + (levelsList[i - 1] - levelsList[i]).toFixed(2));
+  }
+})();
 
 const roughIndexFlute = cam.generateIndexed(plate, Object.assign({}, tallStock, { roughIndex: true, flute: 5, stepdown: 20 }));
 assert.strictEqual(roughIndexFlute.stats.fluteLimited, true);
-assertWithinFlute(roughIndexFlute, 5);
+(function () {
+  const levelsList = cutLevels(roughIndexFlute);
+  for (let i = 1; i < levelsList.length; i += 1) {
+    assert.ok(levelsList[i - 1] - levelsList[i] <= 20.05,
+      "a layer should cut one stepdown, gap " + (levelsList[i - 1] - levelsList[i]).toFixed(2));
+  }
+})();
 
 function tallBox() {
   const faces = [
@@ -1086,7 +1117,14 @@ for (let i = 1; i < layered.points.length; i += 1) {
     assert.ok(drop <= hopStock.stepdown + 0.05, "a feed dug " + drop.toFixed(2) + " mm, deeper than one stepdown");
     if (drop > 0.2) {
       const travel = Math.hypot(point.x - before.x, point.y - before.y);
-      assert.ok(travel > 0.2, "a feed dug straight down at one spot by " + drop.toFixed(2) + " mm");
+      // A layer entry may plunge straight down, but only at plunge feed;
+      // a sloped cutting pass that descends is a ramp the layers forbid.
+      if (travel <= 0.2) {
+        assert.ok(point.feed === hopStock.plunge,
+          "a straight plunge ran at feed " + point.feed + " instead of the plunge feed");
+      } else {
+        assert.ok(drop <= 0.2 + 1e-9, "a sloped pass descended " + drop.toFixed(2) + " mm mid-layer");
+      }
     }
   }
   const travel = Math.hypot(point.x - before.x, point.y - before.y);

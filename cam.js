@@ -2006,8 +2006,9 @@
     const source = mesh;
     const prepared = prepare(mesh, params);
     mesh = prepared.mesh;
-    const flute = fluteLength(params);
-    const alongTool = flute == null ? stepdown : Math.min(stepdown, flute);
+    // Radial step per side pass follows the stepdown: bulk removal is not
+    // flute-limited. The flute still bounds one orientation's axial span.
+    const alongTool = stepdown;
     const clearance = Number(params.clearance) > 0 ? Number(params.clearance) : retract;
     const tilt = sideTilt(params);
     if (tilt == null) throw new Error("Machine B max must be greater than B min.");
@@ -2239,8 +2240,9 @@
     const prepared = prepare(mesh, params);
     mesh = prepared.mesh;
     if (rough) {
-      const flute = fluteLength(params);
-      const alongTool = flute == null ? stepdown : axisBite(params, flute);
+      // Radial step per side pass follows the stepdown: bulk removal is not
+      // flute-limited. The flute still bounds one orientation's axial span.
+      const alongTool = stepdown;
       const clearance = Number(params.clearance) > 0 ? Number(params.clearance) : retract;
       const tilt = sideTilt(params);
       if (tilt == null) throw new Error("Machine B max must be greater than B min.");
@@ -2378,15 +2380,17 @@
     }
     const stepover = params.stepover;
     const spacing = params.pointSpacing;
-    const stepdown = params.stepdown;
-    const flute = fluteLength(params);
-    const bite = flute == null ? stepdown : Math.min(stepdown, flute);
+    // Bulk stock removal steps down by the stepdown alone: the flute does not
+    // limit facing, because the cut only ever engages at the tip. Flute and
+    // holder checks against what remains (model, fixture) run per point in
+    // avoidModel.
+    const bite = params.stepdown;
     const clearance = params.clearance;
     const toolRadius = params.toolDiameter / 2;
     const plunge = Number.isFinite(params.plunge) ? params.plunge : params.feed;
     requirePositive(stepover, "Stepover");
     requirePositive(spacing, "Point spacing");
-    requirePositive(stepdown, "Stepdown");
+    requirePositive(bite, "Stepdown");
     requirePositive(clearance, "Clearance");
     requirePositive(params.toolDiameter, "Tool diameter");
     requirePositive(params.feed, "Feed");
@@ -2460,7 +2464,11 @@
       });
     }
 
-    levels.forEach(function (level) {
+    levels.forEach(function (level, levelIndex) {
+      // The material top at this level is the plane the last level cut, so a
+      // rapid may come down to it and no further, then one plunge at plunge
+      // feed opens the layer.
+      const planeBefore = levelIndex === 0 ? stock.max[2] : levels[levelIndex - 1];
       for (let row = 0; row < columns.length; row += 1) {
         const forward = row % 2 === 0;
         const source = columns[row];
@@ -2473,19 +2481,6 @@
         let segment = [];
         function cutLayer(from) {
           for (let i = from; i < segment.length; i += 1) {
-            push3(segment[i].x, segment[i].y, level, false, params.feed);
-          }
-        }
-        // Ramp in over the start of the row, then cut the row once. Ramping
-        // the whole row and cutting it back leaves a long back-and-forth.
-        function pushRamp(fromZ) {
-          const last = segment.length - 1;
-          const rampTo = Math.min(last, Math.max(1, Math.round(segment.length * 0.25)));
-          for (let i = 0; i <= rampTo; i += 1) {
-            const along = rampTo === 0 ? 1 : i / rampTo;
-            push3(segment[i].x, segment[i].y, fromZ + (level - fromZ) * along, false, plunge);
-          }
-          for (let i = rampTo + 1; i <= last; i += 1) {
             push3(segment[i].x, segment[i].y, level, false, params.feed);
           }
         }
@@ -2511,13 +2506,12 @@
             const safeZ = stock.max[2] + clearance;
             if (previous && previous.z < safeZ - 1e-6) push3(previous.x, previous.y, safeZ, true);
             push3(segment[0].x, segment[0].y, safeZ, true);
-            const engageZ = Math.min(safeZ, level + bite);
+            const engageZ = Math.min(safeZ, planeBefore);
             if (engageZ < safeZ - 1e-6) push3(segment[0].x, segment[0].y, engageZ, true);
-            if (engageZ > level + 1e-6) pushRamp(engageZ);
-            else {
-              push3(segment[0].x, segment[0].y, level, false, params.feed);
-              cutLayer(1);
-            }
+            // Plunge straight down at the row start, then the whole row cuts
+            // flat at one Z: a layer is finished before Z steps down again.
+            push3(segment[0].x, segment[0].y, level, false, plunge);
+            cutLayer(1);
           }
           segment = [];
         }
