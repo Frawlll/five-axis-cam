@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Five-axis CAM</title>
-  <link rel="stylesheet" href="style.css?v=2">
+  <link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
   <header class="topbar">
@@ -87,6 +87,12 @@
           <label>Stock length along Z, mm <input id="stockHeight" type="number" value="20" min="0.1" step="0.1"></label>
           <label>Extra stock below the model, mm <input id="stockBelow" type="number" value="0" min="0" step="0.1"></label>
           <p class="hint">Square stock is a box centered on the model. Round stock is a cylinder on the same center.</p>
+          <h3>Chuck / fixture</h3>
+          <p class="hint">A cylinder on the stock centerline modeling the chuck, collet closer, or jaws. Collision checks treat it like the model, vertical passes stop one flute above its face, and side passes stop on top of it. Top height is measured from work Z0; 0 puts the face on the origin plane. Leave the diameter at 0 for no fixture.</p>
+          <div class="field-row">
+            <label>Fixture Ø, mm <input id="fixtureDiameter" type="number" value="0" min="0" step="0.1"></label>
+            <label>Top above Z0, mm <input id="fixtureTop" type="number" value="0" step="0.1"></label>
+          </div>
           <div class="btn-row">
             <button type="button" class="btn ghost" data-next="model">Back</button>
             <button type="button" class="btn solid" data-next="origin">Next: origin</button>
@@ -343,11 +349,11 @@
       </div>
     </div>
   </div>
-  <script src="lib/three.min.js?v=2"></script>
-  <script src="lib/OrbitControls.js?v=2"></script>
-  <script src="stl.js?v=2"></script>
-  <script src="cam.js?v=2"></script>
-  <script src="viewer.js?v=2"></script>
-  <script src="app.js?v=2"></script>
+  <script src="lib/three.min.js?v=3"></script>
+  <script src="lib/OrbitControls.js?v=3"></script>
+  <script src="stl.js?v=3"></script>
+  <script src="cam.js?v=4"></script>
+  <script src="viewer.js?v=3"></script>
+  <script src="app.js?v=6"></script>
 </body>
 </html>

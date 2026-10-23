@@ -48,6 +48,21 @@ Lifted points are marked (`point.adjusted`) and drawn as red dots; the stats
 bar reports collisions avoided per cutter part. The tool's **Holder Ø**
 field feeds the holder check — set it to your actual holder diameter.
 
+### Chuck / fixture (Stock tab)
+
+The machine's own workholding is part of the collision world. Enter the
+**Fixture Ø** and **top height above Z0** of the chuck, collet closer, or
+jaws: it renders as a copper cylinder under the stock, is checked everywhere
+the model is, vertical roughing stops one flute above its face, side passes
+stop on top of it, and sampled finishes skip the grip zone. Leave the
+diameter at 0 when there is no fixture under the part.
+
+For a part standing in a chuck, the workflow that keeps the collet clear is
+**Roughing · indexed 3+2** with **Clear stock in Z layers** on and the flute
+length set to the depth you can safely open from the top: the vertical pass
+opens only that much, then B indexes (up to your machine's B max) and the
+sides are carved horizontally, clear of the chuck.
+
 ## Backup
 
 The state before the redesign is the first git commit:

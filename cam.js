@@ -216,6 +216,22 @@
     function shift(point) {
       return [point[0] - origin[0], point[1] - origin[1], point[2] - origin[2]];
     }
+    // The chuck, collet closer, or jaw body the cutter must stay clear of.
+    // Entered as a cylinder on the stock centerline; its top height is
+    // measured from work Z0, so 0 puts the fixture face on the origin plane.
+    const fixtureDiameter = Number(params.fixtureDiameter);
+    let fixture = null;
+    if (Number.isFinite(fixtureDiameter) && fixtureDiameter > 0) {
+      const fixtureTop = Number.isFinite(params.fixtureTop) ? params.fixtureTop : 0;
+      const fixtureHeight = Number.isFinite(params.fixtureHeight) && params.fixtureHeight > 0
+        ? params.fixtureHeight
+        : 80;
+      fixture = {
+        radius: fixtureDiameter / 2,
+        top: fixtureTop,
+        bottom: fixtureTop - fixtureHeight
+      };
+    }
     return {
       origin: origin,
       radialLeave: radialLeave,
@@ -226,7 +242,8 @@
         shape: stockShape,
         diameter: stockDiameter
       },
-      model: { min: shift(bounds.min), max: shift(bounds.max) }
+      model: { min: shift(bounds.min), max: shift(bounds.max) },
+      fixture: fixture
     };
   }
 
@@ -238,7 +255,8 @@
       model: setup.model,
       origin: setup.origin,
       radialLeave: setup.radialLeave,
-      axialLeave: setup.axialLeave
+      axialLeave: setup.axialLeave,
+      fixture: setup.fixture
     };
   }
 
@@ -1303,7 +1321,7 @@
     mesh = prepared.mesh;
 
     const found = collectAccessible(mesh, spacing, stickout, bMin, bMax);
-    found.samples = keepAboveHolder(found.samples, mesh, params);
+    found.samples = keepAboveHolder(found.samples, mesh, params, prepared.stock);
     const flute = fluteLength(params);
     const alongTool = flute == null ? null : axisBite(params, flute);
     let maxRoom = 0;
@@ -1418,7 +1436,7 @@
     mesh = prepared.mesh;
 
     const found = collectAccessible(mesh, spacing, stickout, bMin, bMax);
-    found.samples = keepAboveHolder(found.samples, mesh, params);
+    found.samples = keepAboveHolder(found.samples, mesh, params, prepared.stock);
     const flute = fluteLength(params);
     const alongTool = flute == null ? null : axisBite(params, flute);
     let maxRoom = 0;
@@ -1490,18 +1508,34 @@
 
   // Leave the stock under the model unless the operation asks to cut it.
   // A side cutter also stays one radius above that bottom so the body does not
-  // dig under the part and drop it off the machine.
+  // dig under the part and drop it off the machine. With a fixture modeled,
+  // the sides stop above its top face: nothing below the collet or jaws can
+  // be reached anyway, and trying would only drive the holder into them.
   function sideFloor(mesh, stock, params, toolRadius) {
-    if (params && params.cutUnder === true) return stock.min[2];
-    const bottom = mesh && mesh.bounds ? mesh.bounds.min[2] : stock.min[2];
-    return Math.max(stock.min[2], bottom + Math.max(toolRadius, 0));
+    let floor = stock.min[2];
+    if (params && params.cutUnder !== true) {
+      const bottom = mesh && mesh.bounds ? mesh.bounds.min[2] : stock.min[2];
+      floor = Math.max(floor, bottom + Math.max(toolRadius, 0));
+    }
+    const fixture = fixtureOf(params, stock);
+    if (fixture && params && params.cutUnder !== true) {
+      floor = Math.max(floor, fixture.top + 0.5);
+    }
+    return floor;
   }
 
-  function keepAboveHolder(samples, mesh, params) {
-    if (params && params.cutUnder === true) return samples;
+  function keepAboveHolder(samples, mesh, params, stock) {
+    const fixture = fixtureOf(params, stock);
+    const cutUnder = params && params.cutUnder === true;
+    const fixtureTop = fixture && !cutUnder ? fixture.top + 0.05 : -Infinity;
     const bottom = mesh && mesh.bounds ? mesh.bounds.min[2] : -Infinity;
     return samples.filter(function (sample) {
-      return sample.normal[2] >= -0.05 && sample.point[2] >= bottom - 0.05;
+      if (!cutUnder && sample.normal[2] < -0.05) return false;
+      if (sample.point[2] < bottom - 0.05) return false;
+      // Surface inside the grip zone is not reachable without hitting the
+      // chuck, so it is not sampled at all.
+      if (sample.point[2] < fixtureTop) return false;
+      return true;
     });
   }
 
@@ -2160,7 +2194,7 @@
       return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
     }
     const found = collectAccessible(mesh, spacing, stickout, bMin, bMax);
-    found.samples = keepAboveHolder(found.samples, mesh, params);
+    found.samples = keepAboveHolder(found.samples, mesh, params, prepared.stock);
     const bins = indexBins(found.samples, indexAngle).filter(function (bin) {
       const tilt = deg(bin.tilt);
       return tilt >= bMin - 0.5 && tilt <= bMax + 0.5;
@@ -2229,14 +2263,18 @@
   function prependZClear(mesh, params, toolpath) {
     if (!params || params.zClear !== true) return toolpath;
     const clearance = Number(params.clearance) > 0 ? Number(params.clearance) : Number(params.retract);
-    const indexed = toolpath.strategy && toolpath.strategy.indexOf("index") !== -1;
     const flute = fluteLength(params);
+    // Tilting strategies carve the lower stock from the sides, clear of the
+    // chuck, so their vertical opening only exposes the top by one flute.
+    // A vertical 3-axis finish cannot reach around, so it clears full depth.
+    // generateRough also stops levels above a modeled fixture either way.
+    const tilting = /index|simultaneous|spiral|5-axis/.test(toolpath.strategy || "");
     let layers;
     try {
       layers = generateRough(mesh, Object.assign({}, params, {
         clearance: clearance > 0 ? clearance : 8,
         zClear: false,
-        depthLimit: indexed && flute != null ? flute : undefined
+        depthLimit: flute != null && tilting ? flute : undefined
       }));
     } catch (error) {
       if (error && error.message && error.message.indexOf("No roughing levels") === 0) return toolpath;
@@ -2313,13 +2351,20 @@
     // depthLimit caps a vertical opening pass, used when auto-index will
     // rotate B and take the deeper side stock within the flute length.
     const depthLimit = Number(params.depthLimit);
-    const limitFloor = Number.isFinite(depthLimit) && depthLimit > 0 ? stock.max[2] - depthLimit : -Infinity;
+    // A fixture under the stock also caps the vertical reach: the holder must
+    // clear the fixture face, so the tip stops `flute` above it at the deepest.
+    const roughFixture = fixtureOf(params, stock);
+    let floorLimit = Number.isFinite(depthLimit) && depthLimit > 0 ? stock.max[2] - depthLimit : -Infinity;
+    if (roughFixture) {
+      const reach = fluteLength(params) || Math.max(toolRadius * 2, 1);
+      floorLimit = Math.max(floorLimit, roughFixture.top + 0.5 - reach);
+    }
     const levels = [];
     let plane = stock.max[2];
-    while (plane > deepest + 1e-6 && plane > limitFloor + 1e-6) {
+    while (plane > deepest + 1e-6 && plane > floorLimit + 1e-6) {
       let next = plane - bite;
       if (next < deepest) next = deepest;
-      if (next < limitFloor) next = limitFloor;
+      if (next < floorLimit) next = floorLimit;
       if (next >= plane - 1e-6) break;
       levels.push(next);
       plane = next;
@@ -2483,6 +2528,62 @@
     return Number.isFinite(diameter) && diameter > 0 ? diameter / 2 : 0;
   }
 
+  // Fixture cylinder for collision checks, centered on the stock. The setup
+  // already built one in work coordinates; this rebuild accepts raw params so
+  // avoidModel can work from a toolpath plus its params alone.
+  function fixtureOf(params, stock) {
+    const diameter = Number(params && params.fixtureDiameter);
+    if (!Number.isFinite(diameter) || diameter <= 0) return null;
+    const top = Number.isFinite(params.fixtureTop) ? params.fixtureTop : 0;
+    const height = Number.isFinite(params.fixtureHeight) && params.fixtureHeight > 0 ? params.fixtureHeight : 80;
+    const cx = stock && stock.min != null ? (stock.min[0] + stock.max[0]) / 2 : 0;
+    const cy = stock && stock.min != null ? (stock.min[1] + stock.max[1]) / 2 : 0;
+    return { radius: diameter / 2, top: top, bottom: top - height, cx: cx, cy: cy };
+  }
+
+  // Closest approach of the cutter to the fixture cylinder. The flute body
+  // plus the holder above it is sampled along the tool axis; a sample inside
+  // the cylinder's footprint and below its top face is a collision. This is
+  // the machine's own structure, so it is checked everywhere the model is.
+  function fixtureContact(tip, axis, params, fixture) {
+    if (!fixture || !(fixture.radius > 0)) return null;
+    const toolAxis = norm(axis) || [0, 0, 1];
+    const radius = Number(params.toolDiameter) / 2;
+    if (!(radius > 0)) return null;
+    const type = params.toolType || "flat";
+    const flute = fluteLength(params) || Math.max(radius * 2, 1);
+    const stickout = Number(params.stickout);
+    const top = Number.isFinite(stickout) && stickout > flute ? stickout : flute;
+    const holderRadius = top > flute ? Math.max(holderRadiusOf(params), radius) : 0;
+    const allow = Math.max(0.08, radius * 0.02);
+    const tipR = tipRadius(params);
+    const ball = type === "ball" || type === "taperball" || type === "bull";
+    const taper = type === "taper" || type === "taperball" || type === "chamfer"
+      ? Math.tan(rad(Number(params.taperAngle) || 0))
+      : 0;
+    const base = type === "taperball" ? radius : Math.max(tipR, 0.05);
+    function radiusAt(distance) {
+      if (distance <= 0) return ball ? radius : Math.max(tipR, 0.05);
+      if (distance < flute) return taper > 0 ? Math.min(base + distance * taper, radius) : radius;
+      return holderRadius > 0 ? holderRadius : radius;
+    }
+    let worst = null;
+    const step = Math.max(0.5, top / 120);
+    for (let distance = 0; distance <= top + 1e-6; distance += step) {
+      const px = tip[0] + toolAxis[0] * distance;
+      const py = tip[1] + toolAxis[1] * distance;
+      const pz = tip[2] + toolAxis[2] * distance;
+      if (pz > fixture.top + allow) continue;
+      const offset = Math.hypot(px - fixture.cx, py - fixture.cy);
+      const limit = fixture.radius + radiusAt(distance) - allow;
+      if (offset < limit) {
+        const depth = Math.max(0, Math.min(limit - offset, fixture.top + allow - pz));
+        if (!worst || depth > worst.depth) worst = { part: "fixture", depth: depth };
+      }
+    }
+    return worst;
+  }
+
   // Which part of the cutter crosses the model: "tip" (ball or end face),
   // "shank" (flute body), or "holder" (the solid above the flute). Touching
   // the cutting surface is allowed, so contact only counts past a small margin.
@@ -2620,20 +2721,23 @@
     return toolContact(mesh, tip, axis, params) != null;
   }
 
-  function pushOffModel(mesh, tip, axis, params) {
+  function pushOffModel(mesh, tip, axis, params, fixture) {
     const toolAxis = norm(axis) || [0, 0, 1];
-    const firstHit = toolContact(mesh, tip, toolAxis, params);
-    if (!firstHit) return 0;
+    function blocked(at) {
+      if (toolGouges(mesh, at, toolAxis, params)) return true;
+      return fixtureContact(at, toolAxis, params, fixture) != null;
+    }
+    if (!blocked(tip)) return 0;
     const flute = fluteLength(params) || Number(params.toolDiameter) || 8;
     const stickout = Number(params.stickout);
     const limit = Math.max(Number(params.retract) || 0, Number(params.clearance) || 0, flute,
       Number.isFinite(stickout) ? stickout : 0, 8);
-    if (toolGouges(mesh, add(tip, scale(toolAxis, limit)), toolAxis, params)) return null;
+    if (blocked(add(tip, scale(toolAxis, limit)))) return null;
     let low = 0;
     let high = limit;
     for (let step = 0; step < 6; step += 1) {
       const mid = (low + high) / 2;
-      if (toolGouges(mesh, add(tip, scale(toolAxis, mid)), toolAxis, params)) low = mid;
+      if (blocked(add(tip, scale(toolAxis, mid)))) low = mid;
       else high = mid;
     }
     return high;
@@ -2649,11 +2753,15 @@
       cornerRadius: params && params.cornerRadius,
       tipDiameter: params && params.tipDiameter,
       holderDiameter: params && params.holderDiameter,
-      stickout: params && params.stickout
+      stickout: params && params.stickout,
+      fixtureDiameter: params && params.fixtureDiameter,
+      fixtureTop: params && params.fixtureTop,
+      fixtureHeight: params && params.fixtureHeight
     });
     let moved = 0;
     let dropped = 0;
-    const partsHit = { tip: 0, shank: 0, holder: 0 };
+    const partsHit = { tip: 0, shank: 0, holder: 0, fixture: 0 };
+    const fixture = fixtureOf(toolParams, toolpath.stock);
     const kept = [];
     toolpath.points.forEach(function (point) {
       if (point.checked) {
@@ -2662,8 +2770,9 @@
       }
       const axis = norm([point.i || 0, point.j || 0, point.k == null ? 1 : point.k]) || [0, 0, 1];
       const tip = [point.x, point.y, point.z];
-      const hit = toolContact(mesh, tip, axis, toolParams);
-      const push = pushOffModel(mesh, tip, axis, toolParams);
+      const hit = toolContact(mesh, tip, axis, toolParams) ||
+        fixtureContact(tip, axis, toolParams, fixture);
+      const push = pushOffModel(mesh, tip, axis, toolParams, fixture);
       if (push == null) {
         dropped += 1;
         if (hit) partsHit[hit.part] += 1;
@@ -2719,7 +2828,8 @@
           previous.j + (point.j - previous.j) * mix,
           previous.k + (point.k - previous.k) * mix
         ]) || [0, 0, 1];
-        const contact = toolContact(mesh, tip, axis, toolParams);
+        const contact = toolContact(mesh, tip, axis, toolParams) ||
+          fixtureContact(tip, axis, toolParams, fixture);
         if (contact) {
           hits = contact;
           break;
@@ -2776,7 +2886,8 @@
       toolpath.stats.collisions = {
         tip: (toolpath.stats.collisions && toolpath.stats.collisions.tip || 0) + partsHit.tip,
         shank: (toolpath.stats.collisions && toolpath.stats.collisions.shank || 0) + partsHit.shank,
-        holder: (toolpath.stats.collisions && toolpath.stats.collisions.holder || 0) + partsHit.holder
+        holder: (toolpath.stats.collisions && toolpath.stats.collisions.holder || 0) + partsHit.holder,
+        fixture: (toolpath.stats.collisions && toolpath.stats.collisions.fixture || 0) + partsHit.fixture
       };
     }
     return toolpath;
@@ -2787,6 +2898,7 @@
     toolpath.stock = prepared.stock;
     toolpath.origin = prepared.origin;
     toolpath.modelBounds = prepared.model;
+    toolpath.fixture = prepared.fixture || null;
     toolpath.leave = { radial: prepared.radialLeave, axial: prepared.axialLeave };
     toolpath.pivot = [
       Number(params.pivotX) || 0,
@@ -2817,9 +2929,17 @@
 
   function finishToolpath(strategy, toolType, params, points, singularities) {
     const cuts = points.filter(function (point) { return !point.rapid; });
+    // A loop, not Math.min.apply: big indexed toolpaths run past the
+    // browser's apply argument limit and blow the worker stack.
     const range = function (key) {
-      const values = cuts.map(function (point) { return point[key]; });
-      return { min: Math.min.apply(null, values), max: Math.max.apply(null, values) };
+      let low = Infinity;
+      let high = -Infinity;
+      for (let i = 0; i < cuts.length; i += 1) {
+        const value = cuts[i][key];
+        if (value < low) low = value;
+        if (value > high) high = value;
+      }
+      return { min: low, max: high };
     };
     return {
       strategy: strategy,
@@ -3275,6 +3395,8 @@
     avoidModel: avoidModel,
     toolContact: toolContact,
     toolGouges: toolGouges,
+    fixtureOf: fixtureOf,
+    fixtureContact: fixtureContact,
     toGcode: toGcode,
     combinePrograms: combinePrograms,
     makeStockGrid: makeStockGrid,

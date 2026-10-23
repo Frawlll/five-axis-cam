@@ -64,6 +64,8 @@
       holderDiameter: num("holderDiameter") || 0,
       stockShape: document.getElementById("stockShape").value,
       stockDiameter: num("stockDiameter"),
+      fixtureDiameter: num("fixtureDiameter") || 0,
+      fixtureTop: num("fixtureTop") || 0,
       bMin: num("bMin"),
       bMax: num("bMax"),
       cMin: num("cMin"),
@@ -99,6 +101,25 @@
     }, kind === "error" ? 6000 : 3500);
   }
 
+  // The full program stays in memory; the panel shows a preview. Rendering a
+  // six-figure-line <pre> layouts itself into a renderer crash.
+  function setGcodeView(text) {
+    const el = document.getElementById("gcode");
+    if (!text || text.indexOf("G0") < 0 && text.indexOf("G1") < 0) {
+      el.textContent = text;
+      return;
+    }
+    const lines = text.split("\n");
+    if (lines.length <= 1400) {
+      el.textContent = text;
+      return;
+    }
+    const head = lines.slice(0, 1200).join("\n");
+    const tail = lines.slice(-120).join("\n");
+    el.textContent = head + "\n\n( ... " + (lines.length - 1320) + " lines trimmed ... )\n\n" + tail +
+      "\n\n( " + lines.length + " lines total. Copy or Export writes the complete program. )";
+  }
+
   function explainError(error) {
     if (error && error.message === "Maximum call stack size exceeded") {
       return "The model is too detailed for this point spacing, so the toolpath builder ran out of room. Increase point spacing and try again.";
@@ -115,7 +136,7 @@
 
   let worker = null;
   try {
-    worker = new Worker("cam-worker.js?v=2");
+    worker = new Worker("cam-worker.js?v=3");
   } catch (error) {
     worker = null;
   }
@@ -343,11 +364,24 @@
     viewer.setGround(box.min[2], span);
   }
 
+  function updateFixture() {
+    if (!viewSetup || !viewSetup.fixture || !viewSetup.stock) {
+      viewer.setFixture(null);
+      return;
+    }
+    const box = viewSetup.stock;
+    viewer.setFixture(Object.assign({}, viewSetup.fixture, {
+      cx: (box.min[0] + box.max[0]) / 2,
+      cy: (box.min[1] + box.max[1]) / 2
+    }));
+  }
+
   function frameView() {
     refreshSetup();
     const box = viewSetup && viewSetup.stock;
     viewer.setModel(mesh, box ? viewSetup.origin : [0, 0, 0]);
     updateGround();
+    updateFixture();
     updateStock();
     if (box) {
       const bounds = new THREE.Box3(
@@ -565,11 +599,12 @@
     updateToolMesh();
   });
   document.getElementById("mode").addEventListener("change", syncRestField);
-  ["stockWidth", "stockDepth", "stockDiameter", "stockHeight", "stockBelow", "origin", "pivotX", "pivotY", "pivotZ"].forEach(function (id) {
+  ["stockWidth", "stockDepth", "stockDiameter", "stockHeight", "stockBelow", "fixtureDiameter", "fixtureTop", "origin", "pivotX", "pivotY", "pivotZ"].forEach(function (id) {
     document.getElementById(id).addEventListener("change", function () {
       refreshSetup();
       resetStockView();
       updateGround();
+      updateFixture();
       updateStock();
       viewer.frame(null);
     });
@@ -628,12 +663,14 @@
     ["holderDiameter", "holderDiameter"],
     ["stockShape", "stockShape"],
     ["stockDiameter", "stockDiameter"],
+    ["fixtureDiameter", "fixtureDiameter"],
+    ["fixtureTop", "fixtureTop"],
     ["bMin", "bMin"], ["bMax", "bMax"], ["cMin", "cMin"], ["cMax", "cMax"],
     ["xMin", "xMin"], ["xMax", "xMax"], ["yMin", "yMin"], ["yMax", "yMax"],
     ["zMin", "zMin"], ["zMax", "zMax"]
   ];
   const operationFields = setupFields.filter(function (pair) {
-    return ["stockWidth", "stockDepth", "stockHeight", "stockBelow", "origin", "pivotX", "pivotY", "pivotZ", "stockShape", "stockDiameter",
+    return ["stockWidth", "stockDepth", "stockHeight", "stockBelow", "origin", "pivotX", "pivotY", "pivotZ", "stockShape", "stockDiameter", "fixtureDiameter", "fixtureTop",
       "bMin", "bMax", "cMin", "cMax", "xMin", "xMax", "yMin", "yMax", "zMin", "zMax"].indexOf(pair[0]) < 0;
   });
   let operations = [];
@@ -973,6 +1010,7 @@
         (stats.dropped ? " (" + stats.dropped + " dropped)" : ""));
     }
     if (stats.collisions && stats.collisions.holder) parts.push("holder clears: " + stats.collisions.holder);
+    if (stats.collisions && stats.collisions.fixture) parts.push("fixture clears: " + stats.collisions.fixture);
     let travel = "";
     const outside = path.points.filter(function (point) {
       return point.x < params.xMin || point.x > params.xMax ||
@@ -985,7 +1023,9 @@
     bar.textContent = parts.join(" · ") + travel;
     bar.title = parts.join(" · ") + travel;
     document.getElementById("sim").max = String(Math.max(1, path.points.length - 1));
-    document.getElementById("sim").value = String(Math.max(0, path.points.length - 1));
+    // Start at the beginning: carving the whole path at once freezes the page
+    // on six-figure toolpaths, while playback carves it incrementally.
+    document.getElementById("sim").value = "0";
   }
 
   function showOperation(id) {
@@ -1010,7 +1050,7 @@
     toolpath = op.toolpath || null;
     gcode = op.gcode || "";
     document.getElementById("gcodeTitle").textContent = op.name + (gcode ? "" : " — not generated yet");
-    document.getElementById("gcode").textContent = gcode || "Generate this operation to see its G-code. Nothing is downloaded until you export.";
+    setGcodeView(gcode || "Generate this operation to see its G-code. Nothing is downloaded until you export.");
     if (toolpath) presentToolpath(toolpath, readParams());
     else document.getElementById("stats").textContent = op.name + (gcode ? " has G-code saved with the project. Generate it again to simulate." : " is ready. Generate it to build the toolpath.");
     resetStockView();
@@ -1097,15 +1137,17 @@
       viewSetup = {
         origin: toolpath.origin,
         stock: toolpath.stock,
-        model: toolpath.modelBounds
+        model: toolpath.modelBounds,
+        fixture: toolpath.fixture
       };
       document.getElementById("gcodeTitle").textContent = op.name;
-      document.getElementById("gcode").textContent = gcode;
+      setGcodeView(gcode);
       presentToolpath(toolpath, params);
       resetStockView();
       updatePaths();
       updateToolMesh();
       updateGround();
+      updateFixture();
       draw();
       refreshOperationList();
       setStatus("Ready");
@@ -1453,6 +1495,7 @@
       document.getElementById("dropHint").hidden = false;
       viewer.setModel(null);
       viewer.setGround(null);
+      viewer.setFixture(null);
       updatePaths();
     }
     syncToolFields();
@@ -1515,6 +1558,7 @@
     resetStockView();
     viewer.setModel(null);
     viewer.setGround(null);
+    viewer.setFixture(null);
     viewer.setSimPose(null, "table", [0, 0, 0]);
     refreshOperationList();
     updatePaths();
@@ -1662,7 +1706,8 @@
   });
 
   document.getElementById("copyGcode").addEventListener("click", function () {
-    const text = document.getElementById("gcode").textContent || "";
+    const op = selectedOperation();
+    const text = (op && op.gcode) || gcode || "";
     if (!text || text.indexOf("G0") < 0 && text.indexOf("G1") < 0) {
       toast("Generate an operation first.", "error");
       return;

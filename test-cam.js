@@ -1229,5 +1229,67 @@ assert.strictEqual(
   cam.toolGouges(plane, [4, 5, 5], [0, 0, 1], holderParams)
 );
 
+// Fixture: the chuck under the stock is part of the collision world.
+const chuck = { radius: 30, top: 0, bottom: -80, cx: 0, cy: 0 };
+const chuckParams = { toolType: "flat", toolDiameter: 6, flute: 10, stickout: 30, holderDiameter: 20, fixtureDiameter: 60, fixtureTop: 0 };
+const drilled = cam.fixtureContact([0, 0, -4], [0, 0, 1], chuckParams, chuck);
+assert.ok(drilled && drilled.part === "fixture", "a tip below the fixture face should report fixture, got " + JSON.stringify(drilled));
+assert.ok(drilled.depth > 0, "fixture contact should carry a depth");
+assert.strictEqual(cam.fixtureContact([0, 0, 8], [0, 0, 1], chuckParams, chuck), null, "a pose clear of the fixture face should pass");
+assert.strictEqual(cam.fixtureContact([0, 0, -4], [0, 0, 1], chuckParams, null), null, "no fixture modeled means no fixture check");
+// Holder sideways over the chuck: a horizontal cutter slightly below the
+// fixture face reaches its body into the cylinder footprint.
+const leanedOver = cam.fixtureContact([0, 34, -2], [0, -1, 0], chuckParams, chuck);
+assert.ok(leanedOver && leanedOver.part === "fixture", "a holder over the chuck face should report fixture, got " + JSON.stringify(leanedOver));
+
+// avoidModel lifts points that would drive the collet into the chuck.
+// The pose sits outside the box but inside the fixture footprint, so only
+// the fixture can be what blocks it.
+const chucked = cam.avoidModel(guardBox, {
+  tool: { type: "flat", diameter: 6, flute: 10 },
+  stock: { min: [0, -5, 0], max: [30, 15, 10] },
+  points: [
+    { x: 15, y: 5, z: 10, i: 0, j: 0, k: 1, b: 0, c: 0, rapid: true },
+    { x: 15, y: -20, z: -4, i: 0, j: 0, k: 1, b: 0, c: 0, rapid: false }
+  ],
+  stats: { points: 1, rapids: 1, length: 0 }
+}, {
+  toolType: "flat", toolDiameter: 6, flute: 10, stickout: 30, holderDiameter: 20,
+  retract: 8, clearance: 8, fixtureDiameter: 60, fixtureTop: 0
+});
+assert.ok(chucked.stats.collisions && chucked.stats.collisions.fixture > 0, "fixture contacts should be counted");
+assert.ok(chucked.points.every(function (point) { return point.rapid || point.z >= -0.5; }),
+  "the cut point should be lifted clear of the fixture face");
+assert.ok(chucked.points.some(function (point) { return point.adjusted > 0; }), "the lifted point should be marked");
+
+// Roughing stops above the fixture: vertical levels never plan the tool
+// deeper than one flute above the chuck face.
+const chuckedRough = cam.generateRough(guardBox, {
+  toolDiameter: 6,
+  stepover: 8,
+  pointSpacing: 8,
+  stepdown: 2,
+  flute: 4,
+  clearance: 5,
+  plunge: 200,
+  feed: 800,
+  spindle: 6000,
+  radialLeave: 0,
+  axialLeave: 0,
+  stockWidth: 40,
+  stockDepth: 40,
+  stockHeight: 12,
+  stockBelow: 0,
+  fixtureDiameter: 80,
+  fixtureTop: 8,
+  origin: "model-min",
+  modelName: "chucked.stl"
+});
+const chuckedCuts = chuckedRough.points.filter(function (point) { return !point.rapid; });
+assert.ok(chuckedCuts.length > 4, "roughing above the fixture should still cut");
+chuckedCuts.forEach(function (point) {
+  assert.ok(point.z > 8.4 - 4 - 0.1, "roughing cut at Z " + point.z.toFixed(2) + " goes deeper than one flute above the fixture face");
+});
+
 console.log("ok");
 console.log(JSON.stringify(path.stats));

@@ -58,6 +58,7 @@
     this.stockMesh = null;
     this.stockGrid = null;
     this.stockDirty = false;
+    this.fixtureMesh = null;
     this.gridHelper = null;
     this.axesHelper = null;
     this.toolGroup = null;
@@ -197,6 +198,36 @@
   CamViewer.prototype.setShowStock = function (shown) {
     this.showStock = shown;
     if (this.stockMesh) this.stockMesh.visible = shown;
+    this.needsRender = true;
+  };
+
+  // Chuck / collet fixture: a copper-tinted cylinder under the stock. It is
+  // part of the collision world, so it swings with the table like the stock.
+  CamViewer.prototype.setFixture = function (fixture) {
+    if (this.fixtureMesh) {
+      this.tableGroup.remove(this.fixtureMesh);
+      this.fixtureMesh.geometry.dispose();
+      this.fixtureMesh.material.dispose();
+      this.fixtureMesh = null;
+    }
+    if (!fixture || !(fixture.radius > 0)) {
+      this.needsRender = true;
+      return;
+    }
+    const height = Math.max(fixture.top - fixture.bottom, 1);
+    const geometry = new THREE.CylinderGeometry(fixture.radius, fixture.radius, height, 40);
+    geometry.rotateX(Math.PI / 2);
+    geometry.translate(fixture.cx || 0, fixture.cy || 0, fixture.bottom + height / 2);
+    const material = new THREE.MeshStandardMaterial({
+      color: 0xc07a4a,
+      metalness: 0.35,
+      roughness: 0.5,
+      transparent: true,
+      opacity: 0.32,
+      depthWrite: false
+    });
+    this.fixtureMesh = new THREE.Mesh(geometry, material);
+    this.tableGroup.add(this.fixtureMesh);
     this.needsRender = true;
   };
 
