@@ -72,6 +72,13 @@ plane is skipped. Stations that would only cut air never index C at all.
 On a tall part in a chuck this typically removes ~90% of the side-pass
 travel compared to blind full-ring machining.
 
+Roughing layers follow shop practice: each Z level is cut flat (pass, step
+over, pass...), opened by one vertical plunge at plunge feed, and Z only
+steps down after the layer is finished. Bulk stock removal steps down by the
+stepdown alone — the flute length does not throttle facing — while flute and
+holder checks stay active against what remains (the model and the fixture).
+Areas too narrow for the tool are left standing for the finishing toolpath.
+
 ## Backup
 
 The state before the redesign is the first git commit:
