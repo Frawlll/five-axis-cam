@@ -1297,6 +1297,64 @@ assert.ok(airTilted.length < memoryTilted.length * 0.3,
   "memory machining should drop tilted passes into already-opened stock, " +
   airTilted.length + " of " + memoryTilted.length + " remain");
 
+// Tilting is for overhangs: a vertical ray cannot see the ring under the
+// mushroom cap, so B0 only faces the cap top and B90 carves the undercut.
+function mushroomMesh() {
+  function slab(x0, y0, x1, y1, z0, z1) {
+    const faces = [
+      [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+      [[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]],
+      [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
+      [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]],
+      [[x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1]],
+      [[x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1]]
+    ];
+    const tris = [];
+    faces.forEach(function (face) {
+      tris.push(stl.triangle(face[0], face[1], face[2]));
+      tris.push(stl.triangle(face[0], face[2], face[3]));
+    });
+    return tris;
+  }
+  return stl.buildMesh(slab(15, 15, 25, 25, 0, 20).concat(slab(0, 0, 40, 40, 20, 26)));
+}
+const mushroomRough = cam.generateIndexed(mushroomMesh(), {
+  roughIndex: true,
+  toolDiameter: 6,
+  toolType: "flat",
+  flute: 6,
+  stickout: 40,
+  stepover: 4,
+  stepdown: 4,
+  pointSpacing: 4,
+  indexAngle: 30,
+  clearance: 6,
+  retract: 5,
+  feed: 800,
+  plunge: 300,
+  spindle: 8000,
+  stockWidth: 44,
+  stockDepth: 44,
+  stockHeight: 30,
+  stockBelow: 0,
+  origin: "stock-center-bottom",
+  zClear: true,
+  bMin: 0,
+  bMax: 120,
+  modelName: "mushroom.stl"
+});
+const mushroomCuts = mushroomRough.points.filter(function (point) { return !point.rapid; });
+const mushroomVertical = mushroomCuts.filter(function (point) { return point.k > 0.99; });
+const mushroomTilted = mushroomCuts.filter(function (point) { return point.k < 0.9; });
+assert.ok(mushroomVertical.length > 0, "the cap top should be faced from B0");
+mushroomVertical.forEach(function (point) {
+  assert.ok(point.z >= 25.9, "a B0 cut at Z " + point.z.toFixed(1) + " reached under the cap it cannot see");
+});
+assert.ok(mushroomTilted.some(function (point) { return point.z < 19.9; }),
+  "the undercut ring under the cap should be carved at B90");
+nearly(mushroomRough.stats.b.min, 0, 1e-6);
+assert.ok(mushroomRough.stats.b.max > 89, "the overhang should tilt B to 90, got " + mushroomRough.stats.b.max);
+
 // Fixture: the chuck under the stock is part of the collision world.
 const chuck = { radius: 30, top: 0, bottom: -80, cx: 0, cy: 0 };
 const chuckParams = { toolType: "flat", toolDiameter: 6, flute: 10, stickout: 30, holderDiameter: 20, fixtureDiameter: 60, fixtureTop: 0 };
