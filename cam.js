@@ -3390,7 +3390,84 @@
       toolName: operation.toolName || "",
       restFrom: typeof operation.restFrom === "string" ? operation.restFrom : "",
       setup: setup,
-      gcode: typeof operation.gcode === "string" ? operation.gcode : ""
+      gcode: typeof operation.gcode === "string" ? operation.gcode : "",
+      toolpath: operation.toolpath || null
+    };
+  }
+
+  // Compact, JSON-safe form of a finished toolpath so a saved project reopens
+  // with its path intact. Each point collapses to a number row; fields only
+  // the generator needs (per-point contact, checked marks) are dropped so a
+  // 100k-point program stays storable.
+  function roundTo(value, digits) {
+    const factor = Math.pow(10, digits);
+    return Math.round(value * factor) / factor;
+  }
+
+  function serializeToolpath(toolpath) {
+    if (!toolpath || !toolpath.points || !toolpath.points.length) return null;
+    const points = toolpath.points.map(function (point) {
+      return [
+        roundTo(point.x, 3), roundTo(point.y, 3), roundTo(point.z, 3),
+        roundTo(point.i == null ? 0 : point.i, 5),
+        roundTo(point.j == null ? 0 : point.j, 5),
+        roundTo(point.k == null ? 1 : point.k, 5),
+        roundTo(point.b, 3), roundTo(point.c, 3),
+        (point.rapid ? 1 : 0) | (point.index ? 2 : 0) | (point.adjusted ? 4 : 0),
+        point.feed == null ? 0 : point.feed,
+        point.adjusted == null ? 0 : roundTo(point.adjusted, 3)
+      ];
+    });
+    return {
+      strategy: toolpath.strategy,
+      tool: toolpath.tool,
+      feed: toolpath.feed,
+      spindle: toolpath.spindle,
+      tcp: !!toolpath.tcp,
+      points: points,
+      stats: toolpath.stats,
+      stock: toolpath.stock,
+      origin: toolpath.origin,
+      modelBounds: toolpath.modelBounds,
+      modelCenterBottom: toolpath.modelCenterBottom,
+      modelName: toolpath.modelName,
+      leave: toolpath.leave,
+      pivot: toolpath.pivot,
+      fixture: toolpath.fixture || null
+    };
+  }
+
+  function deserializeToolpath(saved) {
+    if (!saved || !saved.points || !saved.points.length) return null;
+    const points = saved.points.map(function (row) {
+      const flags = row[8] || 0;
+      const point = {
+        x: row[0], y: row[1], z: row[2],
+        i: row[3], j: row[4], k: row[5],
+        b: row[6], c: row[7],
+        rapid: !!(flags & 1)
+      };
+      if (flags & 2) point.index = true;
+      if (flags & 4) point.adjusted = row[10] || 0;
+      if (row[9]) point.feed = row[9];
+      return point;
+    });
+    return {
+      strategy: saved.strategy,
+      tool: saved.tool,
+      feed: saved.feed,
+      spindle: saved.spindle,
+      tcp: !!saved.tcp,
+      points: points,
+      stats: saved.stats,
+      stock: saved.stock,
+      origin: saved.origin,
+      modelBounds: saved.modelBounds,
+      modelCenterBottom: saved.modelCenterBottom,
+      modelName: saved.modelName,
+      leave: saved.leave,
+      pivot: saved.pivot,
+      fixture: saved.fixture || null
     };
   }
 
@@ -3477,7 +3554,9 @@
     carveStock: carveStock,
     columnTop: columnTop,
     makeProject: makeProject,
-    readProject: readProject
+    readProject: readProject,
+    serializeToolpath: serializeToolpath,
+    deserializeToolpath: deserializeToolpath
   };
 
   if (typeof module !== "undefined" && module.exports) {

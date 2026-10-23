@@ -1474,7 +1474,7 @@
         setup: op.setup || {},
         visible: op.visible !== false,
         gcode: op.gcode || "",
-        toolpath: null
+        toolpath: op.toolpath ? FiveAxisCam.deserializeToolpath(op.toolpath) : null
       };
     });
     selectedOperationId = operations.length ? operations[0].id : null;
@@ -1601,7 +1601,8 @@
             toolName: op.toolName,
             restFrom: op.restFrom || "",
             setup: op.setup,
-            gcode: op.gcode || ""
+            gcode: op.gcode || "",
+            toolpath: op.toolpath ? FiveAxisCam.serializeToolpath(op.toolpath) : null
           };
         })
       });

@@ -856,7 +856,7 @@ assert.strictEqual(openedJob.operations.length, 2);
 assert.strictEqual(openedJob.operations[0].name, "Rough");
 assert.strictEqual(openedJob.operations[1].mode, "simultaneous");
 assert.ok(openedJob.operations[1].gcode.indexOf("T2 M6") > 0);
-assert.strictEqual(openedJob.operations[0].toolpath, undefined);
+assert.ok(openedJob.operations[0].toolpath == null, "operations without a path store no toolpath");
 
 const restRough = {
   name: "Rough",
@@ -1416,6 +1416,43 @@ assert.ok(chuckedCuts.length > 4, "roughing above the fixture should still cut")
 chuckedCuts.forEach(function (point) {
   assert.ok(point.z > 8.4 - 4 - 0.1, "roughing cut at Z " + point.z.toFixed(2) + " goes deeper than one flute above the fixture face");
 });
+
+// Toolpaths survive the project round trip: a saved project reopens with its
+// path, so the G-code and the simulation come back without regenerating.
+const savedSpiral = cam.serializeToolpath(spiral);
+assert.ok(savedSpiral && savedSpiral.points.length === spiral.points.length);
+const clonedSpiral = JSON.parse(JSON.stringify(savedSpiral));
+const restoredSpiral = cam.deserializeToolpath(clonedSpiral);
+assert.strictEqual(restoredSpiral.points.length, spiral.points.length);
+assert.strictEqual(cam.toGcode(restoredSpiral), cam.toGcode(spiral));
+assert.strictEqual(restoredSpiral.stats.points, spiral.stats.points);
+assert.ok(restoredSpiral.points.every(function (point, index) {
+  const source = spiral.points[index];
+  return point.rapid === source.rapid &&
+    Math.abs(point.i - source.i) < 1e-4 &&
+    Math.abs(point.k - source.k) < 1e-4;
+}), "axis vectors and rapid flags must round trip");
+const adjustedSource = spiral.points.filter(function (point) { return point.adjusted > 0; }).length;
+const adjustedRestored = restoredSpiral.points.filter(function (point) { return point.adjusted > 0; }).length;
+assert.strictEqual(adjustedRestored, adjustedSource, "collision-adjusted markers must round trip");
+const pathProject = cam.makeProject({
+  name: "Pathed",
+  triangles: [[[0, 0, 0], [10, 0, 0], [0, 10, 0]]],
+  operations: [{
+    id: "op-1",
+    name: "Spiral",
+    mode: "spiral",
+    setup: {},
+    gcode: cam.toGcode(spiral),
+    toolpath: savedSpiral
+  }]
+});
+const openedPathed = cam.readProject(JSON.stringify(pathProject));
+assert.ok(openedPathed.operations[0].toolpath && openedPathed.operations[0].toolpath.points.length === spiral.points.length,
+  "the project file format must carry the toolpath");
+const fromFile = cam.deserializeToolpath(openedPathed.operations[0].toolpath);
+assert.strictEqual(cam.toGcode(fromFile), cam.toGcode(spiral));
+
 
 console.log("ok");
 console.log(JSON.stringify(path.stats));
