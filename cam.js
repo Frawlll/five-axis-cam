@@ -794,7 +794,7 @@
           run = [];
         }
         line.forEach(function (point, index) {
-          if (points.length + samples.length + run.length > 40000) {
+          if (points.length + samples.length + run.length > 200000) {
             throw new Error("Point spacing is too fine for this model. Increase point spacing and generate again.");
           }
           // Near the silhouette the finite-difference normal loses a raycast
@@ -911,7 +911,7 @@
           blocked += 1;
           return;
         }
-        if (kept.size >= 40000) {
+        if (kept.size >= 200000) {
           throw new Error("Point spacing is too fine for this model. Increase point spacing and generate again.");
         }
         kept.set(id, { x: point[0], y: point[1], point: point, normal: tri.n });
@@ -1000,6 +1000,7 @@
       { id: "bull6", name: "6 mm bullnose", type: "bull", diameter: 6, flute: 18, stickout: 30, number: 3, cornerRadius: 1, taperAngle: 0, tipDiameter: 0, holderDiameter: 12 },
       { id: "taper6", name: "6 mm taper", type: "taper", diameter: 6, flute: 20, stickout: 30, number: 4, cornerRadius: 0, taperAngle: 5, tipDiameter: 1, holderDiameter: 12 },
       { id: "taperball6", name: "6 mm tapered ball, 5°", type: "taperball", diameter: 6, flute: 20, stickout: 30, number: 7, cornerRadius: 3, taperAngle: 5, tipDiameter: 6, holderDiameter: 12 },
+      { id: "taperball1", name: "1 mm tapered ball, 3°", type: "taperball", diameter: 1, flute: 8, stickout: 20, number: 8, cornerRadius: 0.5, taperAngle: 3, tipDiameter: 1, holderDiameter: 10 },
       { id: "chamfer10", name: "10 mm chamfer", type: "chamfer", diameter: 10, flute: 8, stickout: 25, number: 5, cornerRadius: 0, taperAngle: 45, tipDiameter: 0, holderDiameter: 20 },
       { id: "drill6", name: "6 mm drill", type: "drill", diameter: 6, flute: 30, stickout: 40, number: 6, cornerRadius: 0, taperAngle: 59, tipDiameter: 0, holderDiameter: 12 }
     ];
