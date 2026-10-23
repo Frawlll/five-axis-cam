@@ -52,8 +52,18 @@
     const span = Math.max(bounds.max[0] - bounds.min[0], bounds.max[1] - bounds.min[1], 1);
     const cell = cellSize > 0 ? cellSize : Math.max(span / 40, 1);
     const grid = new Map();
-    function key(ix, iy) {
-      return ix + "," + iy;
+    // Cell keys are packed integers, not strings: the collision sweep runs
+    // millions of grid lookups per toolpath and string hashing dominated it.
+    // Cells outside the packed range hold no triangles, so they fold onto a
+    // key that is never stored.
+    const CELL_SPAN = 2048;
+    function key2(ix, iy) {
+      if (ix < 0 || iy < 0 || ix >= CELL_SPAN || iy >= CELL_SPAN) return -1;
+      return ix * CELL_SPAN + iy;
+    }
+    function key3(ix, iy, iz) {
+      if (ix < 0 || iy < 0 || iz < 0 || ix >= CELL_SPAN || iy >= CELL_SPAN || iz >= CELL_SPAN) return -1;
+      return (ix * CELL_SPAN + iy) * CELL_SPAN + iz;
     }
     function cellIndex(v, origin) {
       return Math.floor((v - origin) / cell);
@@ -69,7 +79,7 @@
       const iy1 = cellIndex(maxY, bounds.min[1]);
       for (let ix = ix0; ix <= ix1; ix += 1) {
         for (let iy = iy0; iy <= iy1; iy += 1) {
-          const id = key(ix, iy);
+          const id = key2(ix, iy);
           let bucket = grid.get(id);
           if (!bucket) {
             bucket = [];
@@ -102,14 +112,14 @@
       } else {
         for (let ix = ix0; ix <= ix1; ix += 1) {
           for (let iy = iy0; iy <= iy1; iy += 1) {
-            const xy = ix + "," + iy;
+            const xy = key2(ix, iy);
             let column = columns3.get(xy);
             if (!column) {
               column = [];
               columns3.set(xy, column);
             }
             for (let iz = iz0; iz <= iz1; iz += 1) {
-              const id = xy + "," + iz;
+              const id = key3(ix, iy, iz);
               let bucket = grid3.get(id);
               if (!bucket) {
                 bucket = [];
@@ -138,7 +148,7 @@
     function raycast(x, y) {
       const ix = cellIndex(x, bounds.min[0]);
       const iy = cellIndex(y, bounds.min[1]);
-      const bucket = grid.get(key(ix, iy));
+      const bucket = grid.get(key2(ix, iy));
       if (!bucket) return null;
       let best = null;
       for (let i = 0; i < bucket.length; i += 1) {
@@ -174,7 +184,7 @@
       const seen = new Set();
       const limit = Math.min(4000, Math.ceil(maxDistance / cell) + 8);
       for (let step = 0; step < limit; step += 1) {
-        const bucket = grid3.get(ix + "," + iy + "," + iz);
+        const bucket = grid3.get(key3(ix, iy, iz));
         if (bucket) {
           for (let i = 0; i < bucket.length; i += 1) {
             const index = bucket[i];
@@ -242,7 +252,7 @@
       if (Number.isFinite(span) && span > 0 && span < 20000) {
         for (let ix = ix0; ix <= ix1; ix += 1) {
           for (let iy = iy0; iy <= iy1; iy += 1) {
-            const column = columns3.get(ix + "," + iy);
+            const column = columns3.get(key2(ix, iy));
             if (!column) continue;
             for (let n = 0; n < column.length; n += 2) {
               const iz = column[n];
@@ -269,13 +279,120 @@
       return found;
     }
 
+    // Bounding-volume hierarchy over triangle bounding spheres, built on
+    // first use. Collision queries walk it as a capsule around the tool and
+    // visit only the few triangles that can touch it, instead of every
+    // surface triangle inside a query box.
+    let bvh = null;
+    function ensureBvh() {
+      if (bvh) return;
+      const items = new Array(triangles.length);
+      for (let i = 0; i < triangles.length; i += 1) {
+        const tri = triangles[i];
+        const cx = (tri.a[0] + tri.b[0] + tri.c[0]) / 3;
+        const cy = (tri.a[1] + tri.b[1] + tri.c[1]) / 3;
+        const cz = (tri.a[2] + tri.b[2] + tri.c[2]) / 3;
+        const ra = Math.hypot(tri.a[0] - cx, tri.a[1] - cy, tri.a[2] - cz);
+        const rb = Math.hypot(tri.b[0] - cx, tri.b[1] - cy, tri.b[2] - cz);
+        const rc = Math.hypot(tri.c[0] - cx, tri.c[1] - cy, tri.c[2] - cz);
+        items[i] = { i: i, x: cx, y: cy, z: cz, r: Math.max(ra, rb, rc) };
+      }
+      const nodes = [];
+      function build(lo, hi) {
+        let minx = Infinity, miny = Infinity, minz = Infinity;
+        let maxx = -Infinity, maxy = -Infinity, maxz = -Infinity;
+        for (let k = lo; k < hi; k += 1) {
+          const it = items[k];
+          if (it.x - it.r < minx) minx = it.x - it.r;
+          if (it.y - it.r < miny) miny = it.y - it.r;
+          if (it.z - it.r < minz) minz = it.z - it.r;
+          if (it.x + it.r > maxx) maxx = it.x + it.r;
+          if (it.y + it.r > maxy) maxy = it.y + it.r;
+          if (it.z + it.r > maxz) maxz = it.z + it.r;
+        }
+        const cx = (minx + maxx) / 2;
+        const cy = (miny + maxy) / 2;
+        const cz = (minz + maxz) / 2;
+        let r = 0;
+        for (let k = lo; k < hi; k += 1) {
+          const it = items[k];
+          const d = Math.hypot(it.x - cx, it.y - cy, it.z - cz) + it.r;
+          if (d > r) r = d;
+        }
+        const node = { lo: lo, hi: hi, a: -1, b: -1, x: cx, y: cy, z: cz, r: r };
+        nodes.push(node);
+        const id = nodes.length - 1;
+        if (hi - lo <= 4) return id;
+        const ex = maxx - minx;
+        const ey = maxy - miny;
+        const ez = maxz - minz;
+        const axis = ex >= ey && ex >= ez ? 0 : (ey >= ez ? 1 : 2);
+        const slice = items.slice(lo, hi);
+        slice.sort(function (m, n) {
+          if (axis === 0) return m.x - n.x;
+          if (axis === 1) return m.y - n.y;
+          return m.z - n.z;
+        });
+        for (let k = 0; k < slice.length; k += 1) items[lo + k] = slice[k];
+        const mid = (lo + hi) >> 1;
+        node.a = build(lo, mid);
+        node.b = build(mid, hi);
+        return id;
+      }
+      build(0, items.length);
+      bvh = { nodes: nodes, items: items };
+    }
+
+    // Triangles whose bounding sphere reaches within `radius` of the segment
+    // from `point` along unit `dir` for `length`. A conservative superset of
+    // every triangle the segment's capsule can touch.
+    function nearCapsule(point, dir, length, radius) {
+      ensureBvh();
+      const ux = dir[0], uy = dir[1], uz = dir[2];
+      const reach = radius * radius;
+      const out = [];
+      const stack = [0];
+      while (stack.length) {
+        const node = bvh.nodes[stack.pop()];
+        const rx = node.x - point[0];
+        const ry = node.y - point[1];
+        const rz = node.z - point[2];
+        let t = rx * ux + ry * uy + rz * uz;
+        if (t < 0) t = 0; else if (t > length) t = length;
+        const dx = rx - ux * t;
+        const dy = ry - uy * t;
+        const dz = rz - uz * t;
+        const pad = node.r + radius;
+        if (dx * dx + dy * dy + dz * dz > pad * pad) continue;
+        if (node.a < 0) {
+          for (let k = node.lo; k < node.hi; k += 1) {
+            const it = bvh.items[k];
+            const ix = it.x - point[0];
+            const iy = it.y - point[1];
+            const iz = it.z - point[2];
+            let tt = ix * ux + iy * uy + iz * uz;
+            if (tt < 0) tt = 0; else if (tt > length) tt = length;
+            const ex = ix - ux * tt;
+            const ey = iy - uy * tt;
+            const ez = iz - uz * tt;
+            const hit = it.r + radius;
+            if (ex * ex + ey * ey + ez * ez <= hit * hit) out.push(triangles[it.i]);
+          }
+        } else {
+          stack.push(node.a, node.b);
+        }
+      }
+      return out;
+    }
+
     return {
       triangles: triangles,
       bounds: bounds,
       cell: cell,
       raycast: raycast,
       raycastAlong: raycastAlong,
-      trianglesNear: trianglesNear
+      trianglesNear: trianglesNear,
+      nearCapsule: nearCapsule
     };
   }
 

@@ -4,7 +4,7 @@
 // typed arrays plus the setup parameters; this side rebuilds the mesh, runs
 // the strategy, posts the finished toolpath and G-code back.
 
-importScripts("stl.js?v=3", "cam.js?v=7");
+importScripts("stl.js?v=4", "cam.js?v=8");
 
 self.onmessage = function (event) {
   const request = event.data;

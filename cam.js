@@ -2550,40 +2550,47 @@
     return highest + prepared.axialLeave;
   }
 
+  // Allocation-free closest point on a triangle: this runs millions of times
+  // per toolpath, and the vector helpers' per-call arrays dominated the
+  // collision sweep. Same operations in the same order as the vector form.
   function closestOnTriangle(point, tri) {
-    const ab = sub(tri.b, tri.a);
-    const ac = sub(tri.c, tri.a);
-    const ap = sub(point, tri.a);
-    const d1 = dot(ab, ap);
-    const d2 = dot(ac, ap);
+    const ax = tri.a[0], ay = tri.a[1], az = tri.a[2];
+    const bx = tri.b[0], by = tri.b[1], bz = tri.b[2];
+    const cx = tri.c[0], cy = tri.c[1], cz = tri.c[2];
+    const px = point[0], py = point[1], pz = point[2];
+    const abx = bx - ax, aby = by - ay, abz = bz - az;
+    const acx = cx - ax, acy = cy - ay, acz = cz - az;
+    const apx = px - ax, apy = py - ay, apz = pz - az;
+    const d1 = abx * apx + aby * apy + abz * apz;
+    const d2 = acx * apx + acy * apy + acz * apz;
     if (d1 <= 0 && d2 <= 0) return tri.a.slice();
-    const bp = sub(point, tri.b);
-    const d3 = dot(ab, bp);
-    const d4 = dot(ac, bp);
+    const bpx = px - bx, bpy = py - by, bpz = pz - bz;
+    const d3 = abx * bpx + aby * bpy + abz * bpz;
+    const d4 = acx * bpx + acy * bpy + acz * bpz;
     if (d3 >= 0 && d4 <= d3) return tri.b.slice();
     const vc = d1 * d4 - d3 * d2;
     if (vc <= 0 && d1 >= 0 && d3 <= 0) {
       const v = d1 / (d1 - d3);
-      return add(tri.a, scale(ab, v));
+      return [ax + abx * v, ay + aby * v, az + abz * v];
     }
-    const cp = sub(point, tri.c);
-    const d5 = dot(ab, cp);
-    const d6 = dot(ac, cp);
+    const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
+    const d5 = abx * cpx + aby * cpy + abz * cpz;
+    const d6 = acx * cpx + acy * cpy + acz * cpz;
     if (d6 >= 0 && d5 <= d6) return tri.c.slice();
     const vb = d5 * d2 - d1 * d6;
     if (vb <= 0 && d2 >= 0 && d6 <= 0) {
       const w = d2 / (d2 - d6);
-      return add(tri.a, scale(ac, w));
+      return [ax + acx * w, ay + acy * w, az + acz * w];
     }
     const va = d3 * d6 - d5 * d4;
     if (va <= 0 && (d4 - d3) >= 0 && (d5 - d6) >= 0) {
       const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-      return add(tri.b, scale(sub(tri.c, tri.b), w));
+      return [bx + (cx - bx) * w, by + (cy - by) * w, bz + (cz - bz) * w];
     }
     const denom = 1 / (va + vb + vc);
     const v = vb * denom;
     const w = vc * denom;
-    return add(tri.a, add(scale(ab, v), scale(ac, w)));
+    return [ax + abx * v + acx * w, ay + aby * v + acy * w, az + abz * v + acz * w];
   }
 
   function pointInTriangle(point, tri) {
@@ -2689,11 +2696,19 @@
       }
     }
 
-    function radialAt(point) {
-      const rel = sub(point, tip);
-      const axial = dot(rel, toolAxis);
-      const radial2 = Math.max(0, dot(rel, rel) - axial * axial);
-      return { axial: axial, radial: Math.sqrt(radial2) };
+    // Tool-cylindrical placement of one world point, kept in two scalars so
+    // the per-triangle sweep allocates nothing. This is the hottest loop in
+    // the app: every toolpath point, plus interpolation checks, lands here.
+    let placeAxial = 0;
+    let placeRadial = 0;
+    function radialPlace(qx, qy, qz) {
+      const rx = qx - tip[0];
+      const ry = qy - tip[1];
+      const rz = qz - tip[2];
+      const axial = rx * toolAxis[0] + ry * toolAxis[1] + rz * toolAxis[2];
+      const radial2 = Math.max(0, rx * rx + ry * ry + rz * rz - axial * axial);
+      placeAxial = axial;
+      placeRadial = Math.sqrt(radial2);
     }
 
     function limitRadius(axial) {
@@ -2705,52 +2720,104 @@
       return radius;
     }
 
-    function inShank(place) {
-      const limit = limitRadius(place.axial) - allow;
+    function inShankPlace() {
+      const limit = limitRadius(placeAxial) - allow;
       if (!(limit > 0)) return null;
       const shankStart = ball ? ballRadius + allow : allow;
-      if (place.axial > shankStart && place.axial < flute + allow && place.radial < limit) {
-        return { part: "shank", depth: limit - place.radial };
+      if (placeAxial > shankStart && placeAxial < flute + allow && placeRadial < limit) {
+        return { part: "shank", depth: limit - placeRadial };
       }
       return null;
     }
 
-    function inHolder(place) {
+    function inHolderPlace() {
       if (!(holderRadius > 0)) return null;
       const limit = holderRadius - allow;
       if (!(limit > 0)) return null;
-      if (place.axial > flute + allow && place.axial < holderTop + allow && place.radial < limit) {
-        return { part: "holder", depth: limit - place.radial };
+      if (placeAxial > flute + allow && placeAxial < holderTop + allow && placeRadial < limit) {
+        return { part: "holder", depth: limit - placeRadial };
       }
       return null;
     }
 
     const box = Math.max(radius, holderRadius) + allow + 0.5;
-    const near = mesh.trianglesNear(
-      [tip[0] - box, tip[1] - box, tip[2] - box],
-      [tip[0] + box, tip[1] + box, tip[2] + box]
-    );
+    const useBvh = typeof mesh.nearCapsule === "function";
+    const near = useBvh
+      ? mesh.nearCapsule(tip, toolAxis, reach, Math.max(radius, holderRadius) + allow)
+      : mesh.trianglesNear(
+          [tip[0] - box, tip[1] - box, tip[2] - box],
+          [tip[0] + box, tip[1] + box, tip[2] + box]
+        );
     const discRadius = type === "bull"
       ? Math.max(0, radius - ballRadius)
       : (type === "taper" || type === "chamfer" ? Math.max(tipR, 0) : (ball ? 0 : radius));
     const checkDisc = discRadius > allow;
 
+    // Per-triangle bounding sphere, computed once and cached on the face.
+    // Dense meshes put hundreds of surface-hugging triangles in every query
+    // box; almost all clear the cutter and are rejected on this sphere
+    // before the exact closest-point test runs.
+    function boundingSphere(tri) {
+      let bs = tri._bs;
+      if (bs === undefined) {
+        const cx = (tri.a[0] + tri.b[0] + tri.c[0]) / 3;
+        const cy = (tri.a[1] + tri.b[1] + tri.c[1]) / 3;
+        const cz = (tri.a[2] + tri.b[2] + tri.c[2]) / 3;
+        const ra = Math.hypot(tri.a[0] - cx, tri.a[1] - cy, tri.a[2] - cz);
+        const rb = Math.hypot(tri.b[0] - cx, tri.b[1] - cy, tri.b[2] - cz);
+        const rc = Math.hypot(tri.c[0] - cx, tri.c[1] - cy, tri.c[2] - cz);
+        bs = [cx, cy, cz, Math.max(ra, rb, rc)];
+        tri._bs = bs;
+      }
+      return bs;
+    }
+
+    // True when no point of the triangle can land in the flute or holder
+    // band: entirely below the shank start, or wholly outside the widest
+    // radius the cutter presents along its axis.
+    function clearsBody(tri) {
+      const bs = boundingSphere(tri);
+      const axC = (bs[0] - tip[0]) * toolAxis[0] + (bs[1] - tip[1]) * toolAxis[1] + (bs[2] - tip[2]) * toolAxis[2];
+      const shankStart = ball ? ballRadius + allow : allow;
+      if (axC + bs[3] <= shankStart) return true;
+      const axHi = Math.min(axC + bs[3], Math.max(flute, holderTop));
+      const widest = Math.max(limitRadius(axHi), holderRadius);
+      const dx = bs[0] - tip[0] - toolAxis[0] * axC;
+      const dy = bs[1] - tip[1] - toolAxis[1] * axC;
+      const dz = bs[2] - tip[2] - toolAxis[2] * axC;
+      const axisDist = Math.sqrt(Math.max(0, dx * dx + dy * dy + dz * dz));
+      return axisDist - bs[3] >= widest + allow;
+    }
+
     function hitsTip(tri) {
       if (ball) {
-        const closestBall = closestOnTriangle(ballCenter, tri);
-        const gap = len(sub(closestBall, ballCenter));
-        if (gap < ballRadius - allow) return { part: "tip", depth: ballRadius - allow - gap };
+        const bs = boundingSphere(tri);
+        const gx = bs[0] - ballCenter[0];
+        const gy = bs[1] - ballCenter[1];
+        const gz = bs[2] - ballCenter[2];
+        if (Math.sqrt(gx * gx + gy * gy + gz * gz) - bs[3] >= ballRadius - allow) {
+          // The ball cannot reach this triangle, but the body tests below
+          // still consider it.
+        } else {
+          const closestBall = closestOnTriangle(ballCenter, tri);
+          const bx = closestBall[0] - ballCenter[0];
+          const by = closestBall[1] - ballCenter[1];
+          const bz = closestBall[2] - ballCenter[2];
+          const gap = Math.sqrt(bx * bx + by * by + bz * bz);
+          if (gap < ballRadius - allow) return { part: "tip", depth: ballRadius - allow - gap };
+        }
       }
+      if (clearsBody(tri)) return null;
       const closestTip = closestOnTriangle(tip, tri);
-      const place = radialAt(closestTip);
-      const shankHit = inShank(place);
+      radialPlace(closestTip[0], closestTip[1], closestTip[2]);
+      const shankHit = inShankPlace();
       if (shankHit) return shankHit;
-      const holderHit = inHolder(place);
+      const holderHit = inHolderPlace();
       if (holderHit) return holderHit;
-      if (checkDisc && place.radial <= discRadius + allow) {
-        const normal = tri.n || norm(cross(sub(tri.b, tri.a), sub(tri.c, tri.a))) || [0, 0, 1];
-        const outside = dot(sub(tip, closestTip), normal);
-        const cosine = Math.max(-1, Math.min(1, dot(normal, toolAxis)));
+      if (checkDisc && placeRadial <= discRadius + allow) {
+        const normal = tri.n || [0, 0, 1];
+        const outside = (tip[0] - closestTip[0]) * normal[0] + (tip[1] - closestTip[1]) * normal[1] + (tip[2] - closestTip[2]) * normal[2];
+        const cosine = Math.max(-1, Math.min(1, normal[0] * toolAxis[0] + normal[1] * toolAxis[1] + normal[2] * toolAxis[2]));
         const sine = Math.sqrt(Math.max(0, 1 - cosine * cosine));
         if (outside < discRadius * sine - allow) return { part: "tip", depth: discRadius * sine - allow - outside };
       }
@@ -2760,6 +2827,30 @@
     for (let t = 0; t < near.length; t += 1) {
       const hit = hitsTip(near[t]);
       if (hit) return hit;
+    }
+    // The capsule query already spanned tip to the holder top, so the
+    // vertex-and-midspan shank pass runs over the same list; the grid
+    // fallback keeps its separate upper query below.
+    if (useBvh) {
+      const shankPoint = add(tip, scale(toolAxis, reach * 0.5));
+      for (let t = 0; t < near.length; t += 1) {
+        const tri = near[t];
+        if (clearsBody(tri)) continue;
+        radialPlace(tri.a[0], tri.a[1], tri.a[2]);
+        const vA = inShankPlace() || inHolderPlace();
+        if (vA) return vA;
+        radialPlace(tri.b[0], tri.b[1], tri.b[2]);
+        const vB = inShankPlace() || inHolderPlace();
+        if (vB) return vB;
+        radialPlace(tri.c[0], tri.c[1], tri.c[2]);
+        const vC = inShankPlace() || inHolderPlace();
+        if (vC) return vC;
+        const closestShank = closestOnTriangle(shankPoint, tri);
+        radialPlace(closestShank[0], closestShank[1], closestShank[2]);
+        const vS = inShankPlace() || inHolderPlace();
+        if (vS) return vS;
+      }
+      return null;
     }
     if (reach <= box * 2) return null;
     const shankFrom = add(tip, scale(toolAxis, box * 2));
@@ -2779,11 +2870,20 @@
     const shankPoint = add(tip, scale(toolAxis, (box * 2 + reach) * 0.5));
     for (let t = 0; t < upper.length; t += 1) {
       const tri = upper[t];
-      const checks = [radialAt(tri.a), radialAt(tri.b), radialAt(tri.c), radialAt(closestOnTriangle(shankPoint, tri))];
-      for (let c = 0; c < checks.length; c += 1) {
-        const hit = inShank(checks[c]) || inHolder(checks[c]);
-        if (hit) return hit;
-      }
+      if (clearsBody(tri)) continue;
+      radialPlace(tri.a[0], tri.a[1], tri.a[2]);
+      const vA = inShankPlace() || inHolderPlace();
+      if (vA) return vA;
+      radialPlace(tri.b[0], tri.b[1], tri.b[2]);
+      const vB = inShankPlace() || inHolderPlace();
+      if (vB) return vB;
+      radialPlace(tri.c[0], tri.c[1], tri.c[2]);
+      const vC = inShankPlace() || inHolderPlace();
+      if (vC) return vC;
+      const closestShank = closestOnTriangle(shankPoint, tri);
+      radialPlace(closestShank[0], closestShank[1], closestShank[2]);
+      const vS = inShankPlace() || inHolderPlace();
+      if (vS) return vS;
     }
     return null;
   }
