@@ -613,8 +613,11 @@
   // Structured clone of one object per triangle is slow on real STLs.
   function meshArrays(mesh) {
     const count = mesh.triangles.length;
-    const positions = new Float64Array(count * 9);
-    const normals = new Float64Array(count * 9);
+    // Float32 halves the transfer size between workers; at G-code's three
+    // decimals the nanometre-scale rounding is invisible, and every path
+    // (single- or multi-core) uses the same arrays so results stay identical.
+    const positions = new Float32Array(count * 9);
+    const normals = new Float32Array(count * 9);
     for (let i = 0; i < count; i += 1) {
       const tri = mesh.triangles[i];
       const at = i * 9;

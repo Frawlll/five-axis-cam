@@ -562,7 +562,9 @@
       recordRest(toolpath, params, restSkipped);
       toolpath.stats.stepdowns = offsets.length;
     }
-    return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+    const builtPath = prependZClear(source, params, withSetup(toolpath, prepared, params));
+    if (params.__skipAvoid) return builtPath;
+    return avoidModel(mesh, builtPath, params);
   }
 
   // Marching squares over the top-surface heightfield. Nodes with no surface
@@ -858,7 +860,9 @@
     // The vertical tool sits on the C singularity by design; C never moves.
     toolpath.stats.singularities = 0;
     if (restParams(params)) recordRest(toolpath, params, restSkipped);
-    return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+    const builtPath = prependZClear(source, params, withSetup(toolpath, prepared, params));
+    if (params.__skipAvoid) return builtPath;
+    return avoidModel(mesh, builtPath, params);
   }
 
   function triangleSamples(tri, spacing) {
@@ -1378,7 +1382,9 @@
       recordFlute(toolpath, params, alongTool);
       toolpath.stats.stepdowns = offsets.length;
     }
-    return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+    const builtPath = prependZClear(source, params, withSetup(toolpath, prepared, params));
+    if (params.__skipAvoid) return builtPath;
+    return avoidModel(mesh, builtPath, params);
   }
 
   // Spiral order: rings of constant radius connected by angle, so the cutter
@@ -1495,7 +1501,9 @@
       recordFlute(toolpath, params, alongTool);
       toolpath.stats.stepdowns = offsets.length;
     }
-    return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+    const builtPath = prependZClear(source, params, withSetup(toolpath, prepared, params));
+    if (params.__skipAvoid) return builtPath;
+    return avoidModel(mesh, builtPath, params);
   }
 
   // B nearest 90 degrees that this trunnion can reach. That presents the side
@@ -2338,7 +2346,9 @@
     if (rough || (flute != null && shells > 1) || useRest) toolpath.stats.stepdowns = shells;
     if (flute != null) recordFlute(toolpath, params, alongTool);
     if (useRest) recordRest(toolpath, params, restSkipped);
-    return avoidModel(mesh, prependZClear(source, params, withSetup(toolpath, prepared, params)), params);
+    const builtPath = prependZClear(source, params, withSetup(toolpath, prepared, params));
+    if (params.__skipAvoid) return builtPath;
+    return avoidModel(mesh, builtPath, params);
   }
 
   function prependZClear(mesh, params, toolpath) {
@@ -2743,12 +2753,28 @@
 
     const box = Math.max(radius, holderRadius) + allow + 0.5;
     const useBvh = typeof mesh.nearCapsule === "function";
-    const near = useBvh
-      ? mesh.nearCapsule(tip, toolAxis, reach, Math.max(radius, holderRadius) + allow)
-      : mesh.trianglesNear(
-          [tip[0] - box, tip[1] - box, tip[2] - box],
-          [tip[0] + box, tip[1] + box, tip[2] + box]
-        );
+    // Candidate lists, one per cutter region, instead of one fat capsule
+    // spanning the whole tool at holder radius. A detail tool hugging the
+    // surface then only pays for triangles its tip can actually reach, and
+    // the holder query high above the surface usually comes back empty.
+    let tipNear;
+    let bodyNear;
+    if (useBvh) {
+      const tipRadius = (ball ? ballRadius : Math.max(tipR, radius)) + allow;
+      tipNear = mesh.nearCapsule(ball ? ballCenter : tip, toolAxis, 0.001, tipRadius);
+      bodyNear = mesh.nearCapsule(tip, toolAxis, flute, limitRadius(flute) + allow);
+      if (holderTop > flute) {
+        const holderNear = mesh.nearCapsule(tip, toolAxis, holderTop, holderRadius + allow);
+        for (let t = 0; t < holderNear.length; t += 1) bodyNear.push(holderNear[t]);
+      }
+    } else {
+      tipNear = mesh.trianglesNear(
+        [tip[0] - box, tip[1] - box, tip[2] - box],
+        [tip[0] + box, tip[1] + box, tip[2] + box]
+      );
+      bodyNear = tipNear;
+    }
+    const near = tipNear;
     const discRadius = type === "bull"
       ? Math.max(0, radius - ballRadius)
       : (type === "taper" || type === "chamfer" ? Math.max(tipR, 0) : (ball ? 0 : radius));
@@ -2790,24 +2816,22 @@
       return axisDist - bs[3] >= widest + allow;
     }
 
-    function hitsTip(tri) {
-      if (ball) {
-        const bs = boundingSphere(tri);
-        const gx = bs[0] - ballCenter[0];
-        const gy = bs[1] - ballCenter[1];
-        const gz = bs[2] - ballCenter[2];
-        if (Math.sqrt(gx * gx + gy * gy + gz * gz) - bs[3] >= ballRadius - allow) {
-          // The ball cannot reach this triangle, but the body tests below
-          // still consider it.
-        } else {
-          const closestBall = closestOnTriangle(ballCenter, tri);
-          const bx = closestBall[0] - ballCenter[0];
-          const by = closestBall[1] - ballCenter[1];
-          const bz = closestBall[2] - ballCenter[2];
-          const gap = Math.sqrt(bx * bx + by * by + bz * bz);
-          if (gap < ballRadius - allow) return { part: "tip", depth: ballRadius - allow - gap };
-        }
-      }
+    function ballHit(tri) {
+      const bs = boundingSphere(tri);
+      const gx = bs[0] - ballCenter[0];
+      const gy = bs[1] - ballCenter[1];
+      const gz = bs[2] - ballCenter[2];
+      if (Math.sqrt(gx * gx + gy * gy + gz * gz) - bs[3] >= ballRadius - allow) return null;
+      const closestBall = closestOnTriangle(ballCenter, tri);
+      const bx = closestBall[0] - ballCenter[0];
+      const by = closestBall[1] - ballCenter[1];
+      const bz = closestBall[2] - ballCenter[2];
+      const gap = Math.sqrt(bx * bx + by * by + bz * bz);
+      if (gap < ballRadius - allow) return { part: "tip", depth: ballRadius - allow - gap };
+      return null;
+    }
+
+    function bodyHit(tri) {
       if (clearsBody(tri)) return null;
       const closestTip = closestOnTriangle(tip, tri);
       radialPlace(closestTip[0], closestTip[1], closestTip[2]);
@@ -2825,17 +2849,23 @@
       return null;
     }
 
-    for (let t = 0; t < near.length; t += 1) {
-      const hit = hitsTip(near[t]);
+    for (let t = 0; t < tipNear.length; t += 1) {
+      if (ball) {
+        const hit = ballHit(tipNear[t]);
+        if (hit) return hit;
+      }
+    }
+    for (let t = 0; t < bodyNear.length; t += 1) {
+      const hit = bodyHit(bodyNear[t]);
       if (hit) return hit;
     }
-    // The capsule query already spanned tip to the holder top, so the
+    // The per-region capsules already spanned tip to the holder top, so the
     // vertex-and-midspan shank pass runs over the same list; the grid
     // fallback keeps its separate upper query below.
     if (useBvh) {
       const shankPoint = add(tip, scale(toolAxis, reach * 0.5));
-      for (let t = 0; t < near.length; t += 1) {
-        const tri = near[t];
+      for (let t = 0; t < bodyNear.length; t += 1) {
+        const tri = bodyNear[t];
         if (clearsBody(tri)) continue;
         radialPlace(tri.a[0], tri.a[1], tri.a[2]);
         const vA = inShankPlace() || inHolderPlace();
@@ -2916,8 +2946,46 @@
     return high;
   }
 
-  function avoidModel(mesh, toolpath, params) {
-    if (!toolpath || !toolpath.points || !mesh || typeof mesh.trianglesNear !== "function") return toolpath;
+  // Per-point collision decisions for points[start:end). Each point is
+  // independent, so a worker pool can cover ranges in parallel and merge in
+  // index order; avoidModel uses this same function single-threaded, which
+  // keeps pooled and local results identical by construction.
+  function sweepRange(mesh, points, start, end, toolParams, fixture) {
+    const out = new Array(end - start);
+    for (let index = start; index < end; index += 1) {
+      const point = points[index];
+      if (point.checked) {
+        out[index - start] = null;
+        out[index - start] = { point: point };
+        continue;
+      }
+      const axis = norm([point.i || 0, point.j || 0, point.k == null ? 1 : point.k]) || [0, 0, 1];
+      const tip = [point.x, point.y, point.z];
+      const hit = toolContact(mesh, tip, axis, toolParams) ||
+        fixtureContact(tip, axis, toolParams, fixture);
+      const push = pushOffModel(mesh, tip, axis, toolParams, fixture);
+      if (push == null) {
+        out[index - start] = { drop: true, part: hit ? hit.part : null };
+        continue;
+      }
+      if (push > 0.05) {
+        const lifted = Object.assign({}, point, {
+          x: tip[0] + axis[0] * push,
+          y: tip[1] + axis[1] * push,
+          z: tip[2] + axis[2] * push,
+          adjusted: push
+        });
+        if (hit) lifted.hitPart = hit.part;
+        out[index - start] = { point: lifted, lifted: true, part: hit ? hit.part : null };
+        continue;
+      }
+      out[index - start] = { point: point };
+    }
+    return out;
+  }
+
+  // The tool/fixture collision context shared by the sweep and the finisher.
+  function avoidParams(toolpath, params) {
     const toolParams = Object.assign({}, params || {}, {
       toolType: (params && params.toolType) || (toolpath.tool && toolpath.tool.type) || "flat",
       toolDiameter: (params && params.toolDiameter) || (toolpath.tool && toolpath.tool.diameter) || 0,
@@ -2931,40 +2999,37 @@
       fixtureTop: params && params.fixtureTop,
       fixtureHeight: params && params.fixtureHeight
     });
+    return { toolParams: toolParams, fixture: fixtureOf(toolParams, toolpath.stock) };
+  }
+
+  // Sweep (optional, may have run on a worker pool) + link guarding + stats.
+  function avoidFinish(mesh, toolpath, params, swept) {
+    if (!toolpath || !toolpath.points || !mesh || typeof mesh.trianglesNear !== "function") return toolpath;
+    const context = avoidParams(toolpath, params);
+    const toolParams = context.toolParams;
+    const fixture = context.fixture;
+    if (!swept) {
+      swept = sweepRange(mesh, toolpath.points, 0, toolpath.points.length, toolParams, fixture);
+    }
+    const kept = [];
+    const partsHit = { tip: 0, shank: 0, holder: 0, fixture: 0 };
     let moved = 0;
     let dropped = 0;
-    const partsHit = { tip: 0, shank: 0, holder: 0, fixture: 0 };
-    const fixture = fixtureOf(toolParams, toolpath.stock);
-    const kept = [];
-    toolpath.points.forEach(function (point) {
-      if (point.checked) {
-        kept.push(point);
+    swept.forEach(function (decision) {
+      if (decision == null) {
+        kept.push(decision.point);
         return;
       }
-      const axis = norm([point.i || 0, point.j || 0, point.k == null ? 1 : point.k]) || [0, 0, 1];
-      const tip = [point.x, point.y, point.z];
-      const hit = toolContact(mesh, tip, axis, toolParams) ||
-        fixtureContact(tip, axis, toolParams, fixture);
-      const push = pushOffModel(mesh, tip, axis, toolParams, fixture);
-      if (push == null) {
+      if (decision.drop) {
         dropped += 1;
-        if (hit) partsHit[hit.part] += 1;
+        if (decision.part) partsHit[decision.part] += 1;
         return;
       }
-      if (push > 0.05) {
+      if (decision.lifted) {
         moved += 1;
-        if (hit) partsHit[hit.part] += 1;
-        const lifted = Object.assign({}, point, {
-          x: tip[0] + axis[0] * push,
-          y: tip[1] + axis[1] * push,
-          z: tip[2] + axis[2] * push,
-          adjusted: push
-        });
-        if (hit) lifted.hitPart = hit.part;
-        kept.push(lifted);
-        return;
+        if (decision.part) partsHit[decision.part] += 1;
       }
-      kept.push(point);
+      kept.push(decision.point);
     });
     const guarded = [];
     let relinked = 0;
@@ -3064,6 +3129,11 @@
       };
     }
     return toolpath;
+  }
+
+  function avoidModel(mesh, toolpath, params) {
+    if (!toolpath || !toolpath.points || !mesh || typeof mesh.trianglesNear !== "function") return toolpath;
+    return avoidFinish(mesh, toolpath, params, null);
   }
 
   function withSetup(toolpath, prepared, params) {
@@ -3646,6 +3716,9 @@
     toolContact: toolContact,
     toolGouges: toolGouges,
     fixtureOf: fixtureOf,
+    sweepRange: sweepRange,
+    avoidFinish: avoidFinish,
+    avoidParams: avoidParams,
     fixtureContact: fixtureContact,
     toGcode: toGcode,
     combinePrograms: combinePrograms,
