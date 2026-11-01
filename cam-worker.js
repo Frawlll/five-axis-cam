@@ -7,7 +7,7 @@
 // can contribute; merged in fixed index order it is identical to the
 // single-threaded result.
 
-importScripts("stl.js?v=4", "cam.js?v=10");
+importScripts("stl.js?v=5", "cam.js?v=10");
 
 const PART_NAMES = ["tip", "shank", "holder", "fixture"];
 

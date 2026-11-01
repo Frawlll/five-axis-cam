@@ -181,16 +181,19 @@
       const tDeltaY = Math.abs(dir[1]) < 1e-12 ? Infinity : cell / Math.abs(dir[1]);
       const tDeltaZ = Math.abs(dir[2]) < 1e-12 ? Infinity : cell / Math.abs(dir[2]);
       let best = null;
-      const seen = new Set();
+      // Stamp dedup instead of a fresh Set per ray: sampling fires hundreds
+      // of thousands of these on dense meshes, and the Set allocations
+      // dominated the pass.
+      const stamp = (raycastAlong.stamp = (raycastAlong.stamp || 0) + 1);
       const limit = Math.min(4000, Math.ceil(maxDistance / cell) + 8);
       for (let step = 0; step < limit; step += 1) {
         const bucket = grid3.get(key3(ix, iy, iz));
         if (bucket) {
           for (let i = 0; i < bucket.length; i += 1) {
-            const index = bucket[i];
-            if (seen.has(index)) continue;
-            seen.add(index);
-            const hit = intersectTriangle(triangles[index], origin, dir, maxDistance);
+            const tri = triangles[bucket[i]];
+            if (tri._rs === stamp) continue;
+            tri._rs = stamp;
+            const hit = intersectTriangle(tri, origin, dir, maxDistance);
             if (hit && (!best || hit.t < best.t)) best = hit;
           }
         }

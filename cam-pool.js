@@ -4,7 +4,7 @@
 // collision sweeps so generation can use every core. Results are compact
 // rows: keep [0], drop [1, partIndex], lift [2, partIndex, push, x, y, z].
 
-importScripts("stl.js?v=4", "cam.js?v=10");
+importScripts("stl.js?v=5", "cam.js?v=10");
 
 let poolMesh = null;
 
