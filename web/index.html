@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Five-Axis CAM</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand">Five-Axis CAM</div>
+    <div id="engine" class="chip" title="The engine doing the calculations on this computer"></div>
+    <div id="addresses" class="addresses" title="Open one of these in a browser on any other computer on your network"></div>
+    <div id="jobbar" class="jobbar hidden">
+      <div id="joblabel"></div>
+      <div class="bar"><div id="jobfill"></div></div>
+    </div>
+  </header>
+  <div id="main">
+    <nav id="side"></nav>
+    <section id="panel"></section>
+    <section id="stage">
+      <div id="stagetools" class="toolbar"></div>
+      <div id="viewer"><div id="pathlist" class="pathlist" role="group" aria-label="Toolpaths" hidden></div></div>
+    </section>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+  <input id="open-project" type="file" accept=".facam" class="hidden">
+  <script src="/lib/three.min.js"></script>
+  <script src="/lib/OrbitControls.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

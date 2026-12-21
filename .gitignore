@@ -1,0 +1,7 @@
+# The built CUDA engine: gpu\build.bat or npm run build makes it
+bin/
+
+# Projects the server saves as it runs: models, toolpaths and programs
+data/projects/
+
+node_modules/

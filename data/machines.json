@@ -1,0 +1,75 @@
+[
+ {
+  "id": "bc-trunnion",
+  "name": "BC trunnion",
+  "notes": "B is on the table and carries C. B swings it 90 degrees either way from zero, where the chuck jaws point straight up; C turns without end. Travels and rates are placeholders: replace them with the machine's.",
+  "structure": "table",
+  "rotaries": [
+   {
+    "letter": "B",
+    "mount": "table",
+    "order": 1,
+    "axis": [
+     0,
+     1,
+     0
+    ],
+    "min": -90,
+    "max": 90,
+    "maxRate": 1200
+   },
+   {
+    "letter": "C",
+    "mount": "table",
+    "order": 2,
+    "axis": [
+     0,
+     0,
+     1
+    ],
+    "min": -99999,
+    "max": 99999,
+    "maxRate": 3600
+   }
+  ],
+  "pivot": [
+   0,
+   0,
+   -51.35
+  ],
+  "gaugeLength": 0,
+  "linear": {
+   "X": {
+    "min": -300,
+    "max": 300,
+    "maxFeed": 10000
+   },
+   "Y": {
+    "min": -200,
+    "max": 200,
+    "maxFeed": 10000
+   },
+   "Z": {
+    "min": -100,
+    "max": 250,
+    "maxFeed": 10000
+   }
+  },
+  "maxFeed": 10000,
+  "rapidFeed": 20000,
+  "spindleMax": 24000,
+  "rtcp": true,
+  "post": {
+   "decimals": 3,
+   "lineNumbers": false,
+   "programNumber": 1,
+   "safetyBlock": true,
+   "workOffset": 54,
+   "coolant": "off",
+   "modal": false,
+   "inverseTime": false,
+   "returnHome": false,
+   "cycles": true
+  }
+ }
+]
