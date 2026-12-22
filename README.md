@@ -3,17 +3,41 @@
 Simultaneous 5-axis CAM for a trunnion machine (B and C), posting G-code with
 TCP (the tool tip programmed in work coordinates).
 
+## What it does
+
+You load a 3D model (STL or OBJ), say what stock it is cut from, pick a tool
+and an operation, and the program works out the toolpaths, shows them being
+cut, and writes the G-code.
+
+It has the usual work: roughing, facing, parallel, waterline, spiral and
+steep-and-shallow finishing, and drilling. And it has what hobby CAM mostly
+does not: **simultaneous 5-axis**, the tool held along the surface with the
+table's two rotary axes turning while it cuts, so that a part with detail all
+round, such as a sculpted head, is finished in one continuous program. It
+also cuts indexed 3+2 from a list of directions, finishes walls with the
+tool leaning against them, roughs with the table turned, and checks the tool,
+its holder and the chuck against the part on every move.
+
 The main computer does all the computing, on the NVIDIA graphics card through
 CUDA: the model is loaded into the card's memory once and every toolpath is
 calculated there. Any other computer on the network only opens a web page.
 
-## Experimental: not proven on a machine
+As far as I know, very little open-source CAM makes simultaneous 5-axis
+toolpaths. That is why I wrote this one and why it is here: I hope you enjoy
+it, and I hope you improve on it.
 
-This is experimental software. **No program from it has been run on a real
-machine.** Its toolpaths have been checked in simulation only: the stock
-removal shown in the page and the automated tests below. A simulation is not
-a machine, so it does not show what a control will make of the program. The
-software is provided as is, with no warranty.
+## Experimental: for testing and forking
+
+This is experimental software, put here for people to test and to fork.
+**No program from it has been run on a real machine.** Its toolpaths have
+been checked in simulation only: the stock removal shown in the page and the
+automated tests below. A simulation is not a machine, so it does not show
+what a control will make of the program. The software is provided as is,
+with no warranty.
+
+If you try it, please say what you found in the Issues, good or bad: that is
+what it is here for. Forks are welcome, and it is under the MIT license (see
+License below).
 
 Before the first cut of any program from this, prove it out as you would any
 new program: graphics or dry run, single block, feed override in hand, and a
