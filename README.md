@@ -76,6 +76,25 @@ gpu\build.bat
 engine is running is said at the top of the page. The two give the same
 results; the card is just far faster.
 
+Measured on `yourMesh.stl`, the 467,196-triangle scan in this repository,
+with an RTX 4080 SUPER and, on the processor side, an Intel Core i9-14900K
+given 24 threads:
+
+| Operation | RTX 4080 SUPER | Core i9-14900K, 24 threads |
+| --- | --- | --- |
+| **Roughing** | 37.6 s | over 21.5 min, not finished |
+| **5-axis roughing** | 5.8 s | not measured |
+| **Parallel finish** | 1.4 s | not measured |
+| **Simultaneous 5-axis** (840,000 points) | 1.55 min | not measured |
+| **All four** | 2.30 min | |
+
+On the card all four operations ran one after the other, each from the stock
+the one before left. On the processor only Roughing was measured: it was
+given 21.5 minutes and had not finished, which is already more than 34 times
+the card's time for that operation, and is only a lower bound. Roughing is
+the heaviest of the four, since it measures every index position before it
+cuts. For this part the card is the only practical choice.
+
 ### Start it
 
 1. Double-click `Start Five-Axis CAM.bat`.
@@ -379,6 +398,7 @@ other), a project saved as a file, and the server's API.
 | `web/` | The page: `app.js`, the viewer (`viewer.js`), the machine wizard (`machines.js`), the tools (`tools.js`), the operations (`operations.js`), the program (`program.js`), the model and workpiece tabs, and the style. |
 | `lib/` | three.js r128 and OrbitControls, so the page works offline. |
 | `test/` | The test suite. |
+| `yourMesh.stl` | A 3D scan (467,196 triangles) the program was tested on, and the part the timings under Run it were measured on. It is not needed to run the program. |
 | `data/` | Your machines, tools and projects (made on the first run). |
 
 ## Limits
