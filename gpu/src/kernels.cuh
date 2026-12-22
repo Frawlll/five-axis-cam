@@ -31,7 +31,10 @@ DEV float3 f4v(float4 v) { return make_float3(v.x, v.y, v.z); }
 DEV float fmin3(float a, float b, float c) { return fminf(a, fminf(b, c)); }
 DEV float fmax3(float a, float b, float c) { return fmaxf(a, fmaxf(b, c)); }
 
-// Closest point on triangle ABC to p (Ericson, Real-Time Collision Detection).
+// Closest point on triangle ABC to p (section 5.1.5). From the book Real-Time
+// Collision Detection by Christer Ericson, published by Morgan Kaufmann
+// Publishers, (c) 2005 Elsevier Inc. Kept under that book's license, with
+// this credit (THIRD_PARTY_LICENSES.md).
 DEV float3 closestOnTriangle(float3 p, float3 a, float3 b, float3 c) {
   float3 ab = vsub(b, a), ac = vsub(c, a), ap = vsub(p, a);
   float d1 = vdot(ab, ap), d2 = vdot(ac, ap);
@@ -61,7 +64,10 @@ DEV bool insideTriangle(float3 p, float3 a, float3 b, float3 c, float3 n) {
     && vdot(n, vcross(vsub(a, c), vsub(p, c))) >= eps;
 }
 
-// Closest points c1 on p1q1 and c2 on p2q2 (Ericson 5.1.9).
+// Closest points c1 on p1q1 and c2 on p2q2 (section 5.1.9). From the book
+// Real-Time Collision Detection by Christer Ericson, published by Morgan
+// Kaufmann Publishers, (c) 2005 Elsevier Inc. Kept under that book's license,
+// with this credit (THIRD_PARTY_LICENSES.md).
 DEV void closestSegmentSegment(float3 p1, float3 q1, float3 p2, float3 q2, float3& c1, float3& c2) {
   float3 d1 = vsub(q1, p1), d2 = vsub(q2, p2), r = vsub(p1, p2);
   float A = vdot(d1, d1), E = vdot(d2, d2), F = vdot(d2, r);

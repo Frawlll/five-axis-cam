@@ -7,6 +7,18 @@ The main computer does all the computing, on the NVIDIA graphics card through
 CUDA: the model is loaded into the card's memory once and every toolpath is
 calculated there. Any other computer on the network only opens a web page.
 
+## Experimental: not proven on a machine
+
+This is experimental software. **No program from it has been run on a real
+machine.** Its toolpaths have been checked in simulation only: the stock
+removal shown in the page and the automated tests below. A simulation is not
+a machine, so it does not show what a control will make of the program. The
+software is provided as is, with no warranty.
+
+Before the first cut of any program from this, prove it out as you would any
+new program: graphics or dry run, single block, feed override in hand, and a
+safe Z above the part.
+
 ## Run it
 
 Needs Node.js on the main computer (version 22 or later; written and tested
@@ -326,6 +338,16 @@ other), a project saved as a file, and the server's API.
   another direction reaches is left for a smaller tool or for Roughing from
   the sides, and the finishing says how many points lie under what is left.
 - There is the one G-code dialect; there is no post-processor editor.
+
+## License
+
+MIT: see `LICENSE`. Three small parts come from elsewhere and keep their own
+terms, given in full in `THIRD_PARTY_LICENSES.md`: three.js and two Feather
+icons, both MIT, and two closest-point routines from a textbook, used with
+its credit.
+
+This project is not affiliated with any maker of CNC machines, controls or
+CAM software. Product names in this documentation belong to their owners.
 
 ## History
 

@@ -13,6 +13,7 @@ export async function renderProgram(panel) {
 
   panel.appendChild(h("h2", {}, "Program"));
   panel.appendChild(h("p", { class: "hint" }, "One program with every operation in order, tool changes between tools, and the settings from the Machine tab."));
+  panel.appendChild(h("div", { class: "warn" }, "Experimental software: no program from it has been run on a machine. Its toolpaths are checked in simulation only. Prove out any program before the first cut."));
 
   const ready = project.operations.filter((operation) => operation.state === "ready");
   const missing = project.operations.length - ready.length;

@@ -237,9 +237,11 @@ test("a whole program", () => {
   });
   const lines = program.text.trim().split("\n");
   assert.equal(lines[0], "(Cap on cap.stl)");
+  // Second line: the warning that nothing from this has run on a machine.
+  assert.deepEqual(lines.slice(1, 3), ["(EXPERIMENTAL SOFTWARE: not proven on a machine)", "(Checked in simulation only. Prove out before the first cut.)"]);
   assert.ok(lines.includes("(Finish: 6 mm ballnose, about 1m 0s)"));
   // Header.
-  assert.deepEqual(lines.slice(3, 7), ["G21", "G90", "G17 G40 G49 G80", "G54"]);
+  assert.deepEqual(lines.slice(5, 9), ["G21", "G90", "G17 G40 G49 G80", "G54"]);
   // The 5-axis operation runs under TCP, the drilling under plain length compensation.
   const finishAt = lines.indexOf("T3 M6");
   assert.deepEqual(lines.slice(finishAt, finishAt + 3), ["T3 M6", "S10000 M3", "M8"]);

@@ -2,6 +2,7 @@
   "name": "five-axis-cam",
   "version": "2.0.0",
   "private": true,
+  "license": "MIT",
   "description": "Simultaneous 5-axis CAM. A server on the main PC computes the toolpaths on the GPU (CUDA) and serves the page to any computer on the network.",
   "scripts": {
     "start": "node server/server.mjs",

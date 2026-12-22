@@ -197,6 +197,9 @@ export function postProgram({ operations, machine: machineInput, setup, project 
   const warnings = [];
   let time = 0;
   lines.push(`(${project.name || "Five-axis program"}${project.modelName ? ` on ${project.modelName}` : ""})`);
+  // Second line of every program, where it is read first: nothing from this
+  // has been run on a machine.
+  lines.push("(EXPERIMENTAL SOFTWARE: not proven on a machine)", "(Checked in simulation only. Prove out before the first cut.)");
   for (const entry of operations) {
     lines.push(`(${entry.operation.name}: ${entry.tool.name}, about ${formatTime(entry.result.stats.time)})`);
   }

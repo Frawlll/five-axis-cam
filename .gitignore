@@ -4,4 +4,10 @@ bin/
 # Projects the server saves as it runs: models, toolpaths and programs
 data/projects/
 
+# Model files (STL, OBJ) are the user's own and stay out of the repository,
+# except the one scan the program was tested on
+*.stl
+*.obj
+!yourMesh.stl
+
 node_modules/

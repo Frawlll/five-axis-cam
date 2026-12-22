@@ -28,7 +28,10 @@ export function madd(a, b, s) {
   return [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s];
 }
 
-// Closest point on triangle ABC to p (Ericson, Real-Time Collision Detection).
+// Closest point on triangle ABC to p (section 5.1.5). From the book Real-Time
+// Collision Detection by Christer Ericson, published by Morgan Kaufmann
+// Publishers, (c) 2005 Elsevier Inc. Kept under that book's license, with
+// this credit (THIRD_PARTY_LICENSES.md).
 export function closestOnTriangle(px, py, pz, ax, ay, az, bx, by, bz, cx, cy, cz) {
   const abx = bx - ax;
   const aby = by - ay;
@@ -80,7 +83,10 @@ export function insideTriangle(p, a, b, c, n) {
     && dot(n, cross(sub(a, c), sub(p, c))) >= eps;
 }
 
-// Closest points on segments p1q1 and p2q2 (Ericson 5.1.9): [c1, c2].
+// Closest points on segments p1q1 and p2q2: [c1, c2] (section 5.1.9). From
+// the book Real-Time Collision Detection by Christer Ericson, published by
+// Morgan Kaufmann Publishers, (c) 2005 Elsevier Inc. Kept under that book's
+// license, with this credit (THIRD_PARTY_LICENSES.md).
 export function closestSegmentSegment(p1, q1, p2, q2) {
   const d1 = sub(q1, p1);
   const d2 = sub(q2, p2);
