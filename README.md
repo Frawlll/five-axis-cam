@@ -92,8 +92,9 @@ On the card all four operations ran one after the other, each from the stock
 the one before left. On the processor only Roughing was measured: it was
 given 21.5 minutes and had not finished, which is already more than 34 times
 the card's time for that operation, and is only a lower bound. Roughing is
-the heaviest of the four, since it measures every index position before it
-cuts. For this part the card is the only practical choice.
+expected to be the worst of the four on the processor, since it measures
+every index position before it cuts, but that is an expectation, not a
+measurement. For this part the card is the only practical choice.
 
 ### Start it
 
