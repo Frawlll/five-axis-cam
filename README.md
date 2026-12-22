@@ -45,15 +45,45 @@ safe Z above the part.
 
 ## Run it
 
-Needs Node.js on the main computer (version 22 or later; written and tested
-on 24, from <https://nodejs.org>), and an NVIDIA card for the GPU engine.
-Without one, the program still runs on the processor, only slower.
+### What you need
+
+- A computer running Windows.
+- Node.js, version 22 or later (written and tested on 24), from
+  <https://nodejs.org>. The program is a Node.js server. There is nothing
+  else to install: it uses no packages.
+- For the fast engine, an NVIDIA graphics card, GTX 16-series or RTX
+  20-series or newer. Without one the program still runs on the processor.
+
+To get the program, on GitHub press the green **Code** button and
+**Download ZIP**, and unpack it somewhere it can write its own files, your
+Documents folder for example; or clone the repository.
+
+### Build the GPU engine (recommended)
+
+**Use the graphics card: it calculates the toolpaths far faster than the
+processor.** The engine that runs on the card is not in the repository, so a
+fresh download runs on the processor. The engine is built once, on your
+computer. That needs the CUDA Toolkit
+(<https://developer.nvidia.com/cuda-downloads>) and Visual Studio 2022 or
+later with "Desktop development with C++" (the Build Tools alone will do).
+Then open a command prompt in the folder and run:
+
+```
+gpu\build.bat
+```
+
+`npm run build` is the same thing. It makes `bin\cam-gpu-engine.exe`. Which
+engine is running is said at the top of the page. The two give the same
+results; the card is just far faster.
+
+### Start it
 
 1. Double-click `Start Five-Axis CAM.bat`.
 2. The first time only, Windows asks for permission to let the other computers
    on the network reach this one. It is a firewall rule for TCP port 8080,
-   added once; answer Yes. (If it is declined, this computer can still use the
-   program as it is.)
+   added once. Answer Yes on your own network, and No on a shared one (see
+   below). (If it is declined, this computer can still use the program as it
+   is.)
 3. The window lists the addresses to open. On this computer that is
    <http://localhost:8080>; on another, one of the others, for example
    `http://192.168.50.110:8080`.
@@ -69,6 +99,16 @@ Start Five-Axis CAM.bat --data D:\cam    keep the data somewhere else
 ```
 
 The same without the launcher: `npm start` or `node server/server.mjs`.
+
+### On a shared network
+
+The program has no login. Any computer that can reach this one on port 8080
+can open the page, and change or delete the projects saved on it. The
+launcher's firewall rule opens that port for any program, on every kind of
+network. On your own network that is what the program is for. On a shared
+one, such as shared accommodation or a workplace's guest Wi-Fi, answer No to
+the firewall permission: the program still works on this computer at
+<http://localhost:8080>.
 
 ## Where your files are
 
