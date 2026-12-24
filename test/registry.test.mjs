@@ -23,7 +23,7 @@ test("every strategy is usable from its defaults alone", () => {
     assert.equal(operation.name, "Test", id);
     assert.equal(typeof operation.feed, "number", `${id} feed`);
     assert.ok(operation.feed > 0, `${id} feed`);
-    assert.ok(operation.spindle > 0, `${id} spindle`);
+    assert.equal(operation.spindle, 18000, `${id} default spindle speed`);
     assert.equal(operation.spindleDirection, "cw", id);
     assert.ok(operation.axis && typeof operation.axis.mode === "string", `${id} axis`);
     assert.deepEqual(operationIssues(operation), [], id);

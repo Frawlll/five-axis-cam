@@ -27,6 +27,9 @@ const flag = (key, label, help, extra = {}) => ({ key, label, type: "check", hel
 const text = (key, label, help, extra = {}) => ({ key, label, type: "text", help, ...extra });
 const group = (label, fields, extra = {}) => ({ type: "group", label, fields, ...extra });
 
+// The spindle speed every new operation starts at, whatever its strategy.
+const DEFAULT_SPINDLE = 18000;
+
 const AXIS_DEFAULTS = {
   mode: "normal",
   lead: 0,
@@ -117,7 +120,7 @@ export const STRATEGIES = {
     title: "Simultaneous 5-axis",
     group: "Finishing",
     help: "The whole surface in one operation: every face the machine can reach, in rings around the part from the top down, with the tool held along the surface so all five axes move together.",
-    defaults: { ...SIMULTANEOUS_DEFAULTS, feed: 500, plunge: 200, spindle: 10000, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "", axis: AXIS_DEFAULTS },
+    defaults: { ...SIMULTANEOUS_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "", axis: AXIS_DEFAULTS },
     fields: [
       ...pattern,
       text("center", "Centre", "X Y of the centre the rings are laid around, in work coordinates. Empty for the middle of the model."),
@@ -132,7 +135,7 @@ export const STRATEGIES = {
     title: "Parallel finish",
     group: "Finishing",
     help: "Straight passes across the part at one stepover, vertical (3-axis) or steered along the surface (5-axis).",
-    defaults: { ...PARALLEL_DEFAULTS, feed: 500, plunge: 200, spindle: 10000, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", restMaterial: 0, skipSteeperThan: "", skipShallowerThan: "", normalSmoothing: "", axis: AXIS_DEFAULTS },
+    defaults: { ...PARALLEL_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", restMaterial: 0, skipSteeperThan: "", skipShallowerThan: "", normalSmoothing: "", axis: AXIS_DEFAULTS },
     fields: [
       ...pattern,
       number("angle", "Pass angle", "Direction of the passes in the XY plane; 0 runs along X.", { unit: "deg", step: 1 }),
@@ -150,7 +153,7 @@ export const STRATEGIES = {
     title: "Steep and shallow",
     group: "Finishing",
     help: "Gentle slopes get passes one way and steep slopes passes across them, so walls are not climbed by a single pattern.",
-    defaults: { ...STEEP_DEFAULTS, feed: 500, plunge: 200, spindle: 10000, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "", axis: AXIS_DEFAULTS },
+    defaults: { ...STEEP_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "", axis: AXIS_DEFAULTS },
     fields: [
       ...pattern,
       number("angle", "Pass angle", "Direction of the passes over the gentle slopes.", { unit: "deg", step: 1 }),
@@ -166,7 +169,7 @@ export const STRATEGIES = {
     title: "Waterline finish",
     group: "Finishing",
     help: "The outline of the part at a series of heights: even cusp on steep walls. By default the tool faces the Z axis through the work zero, which suits a trunnion; steer it along the wall or keep it vertical under Tool axis.",
-    defaults: { ...WATERLINE_DEFAULTS, feed: 500, plunge: 200, spindle: 10000, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "", axis: { ...AXIS_DEFAULTS, mode: "to-line", smoothing: 1 } },
+    defaults: { ...WATERLINE_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "", axis: { ...AXIS_DEFAULTS, mode: "to-line", smoothing: 1 } },
     fields: [
       number("stepdown", "Stepdown", "Drop between heights.", { unit: "mm", step: 0.05, min: 0.01 }),
       number("pointSpacing", "Point spacing", "Distance between points along a contour.", { unit: "mm", step: 0.1, min: 0.02 }),
@@ -182,7 +185,7 @@ export const STRATEGIES = {
     title: "Spiral, circular and radial",
     group: "Finishing",
     help: "One continuous spiral, rings, or rays out of a centre.",
-    defaults: { ...SPIRAL_DEFAULTS, feed: 500, plunge: 200, spindle: 10000, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "", axis: AXIS_DEFAULTS, center: "" },
+    defaults: { ...SPIRAL_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "", axis: AXIS_DEFAULTS, center: "" },
     fields: [
       choice("mode", "Pattern", [["spiral", "Spiral"], ["circular", "Concentric rings"], ["radial", "Rays from the centre"]], ""),
       ...pattern,
@@ -198,7 +201,7 @@ export const STRATEGIES = {
     title: "Constant scallop",
     group: "Finishing",
     help: "Passes that follow the edge of the surface inwards, the same distance apart along the surface whatever its slope, so the ridges between them are even. From above, the tool upright. Walls steeper than the limit are left for Waterline finish.",
-    defaults: { ...SCALLOP_DEFAULTS, feed: 500, plunge: 200, spindle: 10000, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "" },
+    defaults: { ...SCALLOP_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "" },
     fields: [
       number("stepover", "Stepover", "Distance between passes, measured along the surface.", { unit: "mm", step: 0.05, min: 0.03 }),
       number("scallop", "Scallop height", "Height of the ridges to leave; it sets the stepover from the tool. Empty to use the stepover above.", { unit: "mm", step: 0.001, min: 0.0005, optional: true }),
@@ -214,7 +217,7 @@ export const STRATEGIES = {
     title: "Pencil finish",
     group: "Finishing",
     help: "One pass along every inside corner, where the tool touches both faces at once: cleans out what a larger tool, or passes across the corner, left there. From above, the tool upright. Use a ball or bull nose no smaller than the corner's own radius.",
-    defaults: { ...PENCIL_DEFAULTS, feed: 500, plunge: 200, spindle: 10000, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "" },
+    defaults: { ...PENCIL_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "" },
     fields: [
       number("pointSpacing", "Point spacing", "Distance between points along a pass.", { unit: "mm", step: 0.1, min: 0.05 }),
       number("cornerAngle", "Least corner angle", "Corners where the two faces turn less than this are left alone.", { unit: "deg", step: 1, min: 3, max: 85 }),
@@ -229,7 +232,7 @@ export const STRATEGIES = {
     title: "Rotary",
     group: "Finishing",
     help: "For a part held on the rotary axis: a helix around Z while the part turns. The tool faces the axis; the lead angle turns it into the feed.",
-    defaults: { ...ROTARY_DEFAULTS, feed: 500, plunge: 200, spindle: 10000, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "", center: "" },
+    defaults: { ...ROTARY_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "", center: "" },
     fields: [
       number("pitch", "Feed per revolution", "Drop of the helix per turn of the part.", { unit: "mm", step: 0.05, min: 0.01 }),
       number("pointSpacing", "Point spacing", "", { unit: "mm", step: 0.1, min: 0.02 }),
@@ -247,7 +250,7 @@ export const STRATEGIES = {
     title: "Indexed 3+2",
     group: "Finishing",
     help: "The part is finished from a list of fixed directions: the table indexes to each, and the surfaces that face it are cut in straight passes with the rotaries standing still. A surface that faces several directions is cut from the nearest. For a turned part, a ring of directions round it makes an indexed finish in place of turning it.",
-    defaults: { ...INDEXED_DEFAULTS, feed: 500, plunge: 200, spindle: 10000, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "" },
+    defaults: { ...INDEXED_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "" },
     fields: [
       text("directions", "Directions", "One tool direction per line as X Y Z in work coordinates, top first.", { multiline: true }),
       number("coneAngle", "Cone angle", "A surface belongs to a direction when its normal is within this of it.", { unit: "deg", step: 1, min: 1, max: 89 }),
@@ -269,7 +272,7 @@ export const STRATEGIES = {
     title: "Flank finish",
     group: "Finishing",
     help: "The part is sliced by a level plane in the middle of the height band, and round that outline a pass runs along Z at every sample, with the ball leaning against the wall from the side it faces. For grooves, slots and splines too narrow for the tool to stand over: each is cut along its length, with the table still while the tool travels. For walls that stand straight along Z through the band; holes in the slice are left alone.",
-    defaults: { ...FLANKS_DEFAULTS, feed: 500, plunge: 200, spindle: 10000, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "" },
+    defaults: { ...FLANKS_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "" },
     fields: [
       ...pattern,
       number("tilt", "Lean of the tool", "How far the tool leans from vertical towards each wall, over the space in front of it. A groove needs enough lean for the shank to clear the wall across it.", { unit: "deg", step: 5, min: 1, max: 85 }),
@@ -291,7 +294,7 @@ export const STRATEGIES = {
     title: "Roughing",
     group: "Roughing",
     help: "Stock comes off one layer at a time, from above. What that leaves beside tall walls and under overhangs is then cut with the part turned to the positions that reach the most of it, layers square to the tool: the positions are found by measuring what each would take off.",
-    defaults: { ...ROUGHING_DEFAULTS, feed: 800, plunge: 300, spindle: 8000, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, maxLift: "", normalSmoothing: "" },
+    defaults: { ...ROUGHING_DEFAULTS, feed: 800, plunge: 300, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, maxLift: "", normalSmoothing: "" },
     fields: [
       number("stepdown", "Stepdown", "Depth removed per layer, from above and from every other position alike.", { unit: "mm", step: 0.1, min: 0.01 }),
       number("stepover", "Stepover", "", { unit: "mm", step: 0.1, min: 0.05 }),
@@ -317,7 +320,7 @@ export const STRATEGIES = {
     title: "Adaptive roughing",
     group: "Roughing",
     help: "Stock comes off in deep layers with a narrow, steady bite: the way is steered so the cutter never takes more than the width of cut, not even in corners. It starts from the open side of the stock, or down a helix where there is none. From above only; follow it with Roughing for what is under overhangs.",
-    defaults: { ...ADAPTIVE_DEFAULTS, feed: 800, plunge: 300, spindle: 8000, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, maxLift: "", normalSmoothing: "" },
+    defaults: { ...ADAPTIVE_DEFAULTS, feed: 800, plunge: 300, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, maxLift: "", normalSmoothing: "" },
     fields: [
       number("stepdown", "Stepdown", "Depth removed per layer. With a narrow cut this can be deep, up to the flute length.", { unit: "mm", step: 0.5, min: 0.05 }),
       number("stepover", "Width of cut", "The most the cutter bites off sideways, held to within a quarter. At most half the tool's diameter.", { unit: "mm", step: 0.1, min: 0.05 }),
@@ -337,7 +340,7 @@ export const STRATEGIES = {
     title: "Spiral roughing",
     group: "Roughing",
     help: "Every layer is one spiral from outside the stock in to its middle, without the turns of straight rows. Best on round stock and parts; where the model stands in the way the spiral is broken and picked up again beyond it. From above only.",
-    defaults: { ...SPIRAL_ROUGHING_DEFAULTS, feed: 800, plunge: 300, spindle: 8000, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, maxLift: "", normalSmoothing: "" },
+    defaults: { ...SPIRAL_ROUGHING_DEFAULTS, feed: 800, plunge: 300, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, maxLift: "", normalSmoothing: "" },
     fields: [
       number("stepdown", "Stepdown", "Depth removed per layer.", { unit: "mm", step: 0.1, min: 0.05 }),
       number("stepover", "Stepover", "How much nearer the middle each turn is.", { unit: "mm", step: 0.1, min: 0.05 }),
@@ -364,7 +367,7 @@ export const STRATEGIES = {
       void indexing;
       void indexLimit;
       void indexLeast;
-      return { ...rest, strategy: "facing", stepdown: 0.5, stepover: 6, pointSpacing: 1, feed: 800, plunge: 300, spindle: 8000, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, maxLift: "", stockLeave: 0, axialLeave: 0.2, rampLength: 0 };
+      return { ...rest, strategy: "facing", stepdown: 0.5, stepover: 6, pointSpacing: 1, feed: 800, plunge: 300, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, maxLift: "", stockLeave: 0, axialLeave: 0.2, rampLength: 0 };
     })(),
     fields: [
       number("stepdown", "Stepdown", "Depth removed per layer.", { unit: "mm", step: 0.1, min: 0.01 }),
@@ -387,7 +390,7 @@ export const STRATEGIES = {
     title: "Roughing from the sides",
     group: "Roughing",
     help: "What roughing from above leaves beside steep faces and under overhangs, taken off with the tool turned to come in from a face of the stock: in layers from that face inward, as far as the cutter can go before the model stops it. Roughing with indexing on does this by itself, from the positions it measures to be best; this one is for cutting a face of the stock in particular, with settings of its own.",
-    defaults: { ...SIDEWAYS_DEFAULTS, feed: 800, plunge: 300, spindle: 8000, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, maxLift: "", normalSmoothing: "" },
+    defaults: { ...SIDEWAYS_DEFAULTS, feed: 800, plunge: 300, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "retract", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, maxLift: "", normalSmoothing: "" },
     fields: [
       choice("sides", "Sides", [["all", "All four"], ["-x", "-X face"], ["+x", "+X face"], ["-y", "-Y face"], ["+y", "+Y face"]], "The faces of the stock the cutter comes in from. The table turns the part to face each one."),
       number("stepdown", "Stepdown", "Depth removed per layer, in from the face.", { unit: "mm", step: 0.1, min: 0.01 }),
@@ -406,7 +409,7 @@ export const STRATEGIES = {
     title: "Drilling",
     group: "Other",
     help: "Holes from a list as canned cycles.",
-    defaults: { ...DRILLING_DEFAULTS, feed: 100, spindle: 2000, spindleDirection: "cw" },
+    defaults: { ...DRILLING_DEFAULTS, feed: 100, spindle: DEFAULT_SPINDLE, spindleDirection: "cw" },
     fields: [
       text("holes", "Holes", "One hole per line: X Y, or X Y depth, or X Y top bottom.", { multiline: true }),
       choice("cycle", "Cycle", DRILL_CYCLES, ""),
@@ -427,7 +430,7 @@ export const STRATEGIES = {
     title: "Helical boring",
     group: "Other",
     help: "Holes larger than the tool, cut by circling down inside them and once round on the floor. No hole needs drilling first. The hole must be in the model.",
-    defaults: { ...BORING_DEFAULTS, feed: 500, plunge: 200, spindle: 8000, spindleDirection: "cw" },
+    defaults: { ...BORING_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw" },
     fields: [
       text("holes", "Holes", "One hole per line: X Y, or X Y depth, or X Y top bottom.", { multiline: true }),
       number("diameter", "Hole diameter", "Finished diameter.", { unit: "mm", step: 0.1, min: 0.1 }),
@@ -449,7 +452,7 @@ export const STRATEGIES = {
     title: "Thread milling",
     group: "Other",
     help: "Internal 60° threads (metric, UN) milled in a hole that is already there. Enter the thread mill as a flat tool: its cutting diameter, the height of its teeth as flute length, and its neck as shank diameter. The depth is where the tool's tip goes; the last half turn at each end is the way in and out.",
-    defaults: { ...THREADING_DEFAULTS, feed: 200, plunge: 200, spindle: 6000, spindleDirection: "cw" },
+    defaults: { ...THREADING_DEFAULTS, feed: 200, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw" },
     fields: [
       text("holes", "Holes", "One hole per line: X Y, or X Y depth, or X Y top bottom.", { multiline: true }),
       number("diameter", "Thread diameter", "Nominal (major) diameter: 8 for M8. Adjust it to fit the gauge.", { unit: "mm", step: 0.01, min: 0.5 }),
