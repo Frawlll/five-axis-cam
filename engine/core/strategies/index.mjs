@@ -120,15 +120,17 @@ export const STRATEGIES = {
     title: "Simultaneous 5-axis",
     group: "Finishing",
     help: "The whole surface in one operation: every face the machine can reach, in rings around the part from the top down, with the tool held along the surface so all five axes move together.",
-    defaults: { ...SIMULTANEOUS_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "", axis: AXIS_DEFAULTS },
+    defaults: { ...SIMULTANEOUS_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", restMaterial: 0, normalSmoothing: "", axis: AXIS_DEFAULTS },
     fields: [
       ...pattern,
       text("center", "Centre", "X Y of the centre the rings are laid around, in work coordinates. Empty for the middle of the model."),
       number("stepdown", "Depth per pass", "Cut down to the surface in passes this deep, measured back along the surface. Empty for one pass straight to the surface, as after roughing.", { unit: "mm", step: 0.1, min: 0.01 }),
       number("crossoverAngle", "Crossover angle", "Faces steeper than this from flat are cut as contours at each height; gentler ones as rings round the centre.", { unit: "deg", step: 1, min: 5, max: 89 }),
       number("reachUnder", "Reach under overhangs", "Faces leaning past what the machine can lean on are cut all the same, with the tool tilted from the surface by up to this: a ball tip touches the surface at its point however it is held, and every point is checked for clearance. Empty for 30° with a ball, bull nose or tapered ball; none with a flat tool.", { unit: "deg", step: 1, min: 0, max: 80, optional: true }),
+      number("restMaterial", "Machine only where stock remains", "Cuts only where the stock map still has more than this above the surface. 0 to finish the whole surface.", { unit: "mm", step: 0.05, min: 0 }),
       ...COMMON_FIELDS(),
     ],
+    usesStock: (operation) => Number(operation.restMaterial) > 0,
     run: simultaneous,
   },
   parallel: {
@@ -201,7 +203,7 @@ export const STRATEGIES = {
     title: "Constant scallop",
     group: "Finishing",
     help: "Passes that follow the edge of the surface inwards, the same distance apart along the surface whatever its slope, so the ridges between them are even. From above, the tool upright. Walls steeper than the limit are left for Waterline finish.",
-    defaults: { ...SCALLOP_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "" },
+    defaults: { ...SCALLOP_DEFAULTS, feed: 500, plunge: 200, spindle: DEFAULT_SPINDLE, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", restMaterial: 0, normalSmoothing: "" },
     fields: [
       number("stepover", "Stepover", "Distance between passes, measured along the surface.", { unit: "mm", step: 0.05, min: 0.03 }),
       number("scallop", "Scallop height", "Height of the ridges to leave; it sets the stepover from the tool. Empty to use the stepover above.", { unit: "mm", step: 0.001, min: 0.0005, optional: true }),
@@ -209,8 +211,10 @@ export const STRATEGIES = {
       number("steepest", "Steepest surface", "Surfaces steeper than this from flat are left out.", { unit: "deg", step: 1, min: 5, max: 82 }),
       choice("order", "Order", [["inward", "From the edge in"], ["outward", "From the middle out"]], ""),
       choice("direction", "Milling direction", [["climb", "Climb"], ["conventional", "Conventional"]], "Climb keeps the uncut material on the tool's right with a clockwise spindle."),
+      number("restMaterial", "Machine only where stock remains", "Cuts only where the stock map still has more than this above the surface. 0 to finish the whole surface.", { unit: "mm", step: 0.05, min: 0 }),
       ...COMMON_FIELDS(false),
     ],
+    usesStock: (operation) => Number(operation.restMaterial) > 0,
     run: scallop,
   },
   pencil: {

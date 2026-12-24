@@ -259,6 +259,7 @@ export async function scallop({ backend, tool, params, onProgress = () => {} }) 
     lines.push(line);
   }
   const heights = await surface.at(lines.flat());
+  const restMaterial = Math.max(0, Number(params.restMaterial) || 0);
   const passes = [];
   let at = 0;
   for (const line of lines) {
@@ -272,7 +273,7 @@ export async function scallop({ backend, tool, params, onProgress = () => {} }) 
     for (const p of line) {
       const top = heights[at];
       at += 1;
-      if (!Number.isFinite(top)) {
+      if (!Number.isFinite(top) || (restMaterial > 0 && backend.stockTop && backend.stockRemaining(p[0], p[1], top) <= restMaterial)) {
         flush();
         continue;
       }

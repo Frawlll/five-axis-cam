@@ -387,6 +387,7 @@ export async function simultaneous({ backend, tool, setup, params, machine, mode
   const bounds = setup.model;
   const center = Array.isArray(params.center) && params.center.length === 2 ? params.center.map(Number) : [(bounds.min[0] + bounds.max[0]) / 2, (bounds.min[1] + bounds.max[1]) / 2];
   const stockLeave = Math.max(0, Number(params.stockLeave) || 0);
+  const restMaterial = Math.max(0, Number(params.restMaterial) || 0);
   const gentle = Math.cos((crossover * Math.PI) / 180);
   const [ox, oy, oz] = setup.origin;
   // A ball tip touches the surface at its point however the tool is held.
@@ -454,10 +455,26 @@ export async function simultaneous({ backend, tool, setup, params, machine, mode
   // Passes cut in depth lie over those of the pass before, and not over one
   // another, so the stock is asked about them a pass in depth at a time.
   const finish = (piece, layer) => {
-    piece.layer = layer;
-    passes.push(piece);
-    const last = piece[piece.length - 1];
-    enter = [last.x, last.y, last.surface];
+    const chunks = [];
+    if (restMaterial > 0 && backend.stockTop) {
+      let run = [];
+      for (const p of piece) {
+        if (backend.stockRemaining(p.x, p.y, p.surface) > restMaterial) run.push(p);
+        else {
+          if (run.length > 1) chunks.push(run);
+          run = [];
+        }
+      }
+      if (run.length > 1) chunks.push(run);
+    } else {
+      chunks.push(piece);
+    }
+    for (const chunk of chunks) {
+      chunk.layer = layer;
+      passes.push(chunk);
+      const last = chunk[chunk.length - 1];
+      enter = [last.x, last.y, last.surface];
+    }
   };
   for (let shell = 0; shell < shells.length; shell += 1) {
     const extra = shells[shell];
