@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { STRATEGIES, normalizeOperation, operationIssues, fieldList, WORKPIECE_FIELDS, serializeOperation } from "../engine/core/strategies/index.mjs";
 import { close } from "./helpers.mjs";
 
-const IDS = ["simultaneous", "parallel", "steep", "waterline", "spiral", "rotary", "indexed", "flanks", "roughing", "facing", "sideways", "drilling"];
+const IDS = ["simultaneous", "parallel", "steep", "waterline", "spiral", "scallop", "pencil", "rotary", "indexed", "flanks", "roughing", "adaptive", "spiralrough", "facing", "sideways", "drilling", "boring", "threading"];
 
 test("the strategies offered", () => {
   assert.deepEqual(Object.keys(STRATEGIES), IDS);

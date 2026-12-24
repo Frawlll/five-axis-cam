@@ -105,7 +105,7 @@ test("the page, its libraries and the engine's pure modules are served", async (
 
 test("what the interface needs to draw its forms", async () => {
   const meta = await ok("GET", "/api/meta");
-  assert.deepEqual(Object.keys(meta.strategies), ["simultaneous", "parallel", "steep", "waterline", "spiral", "rotary", "indexed", "flanks", "roughing", "facing", "sideways", "drilling"]);
+  assert.deepEqual(Object.keys(meta.strategies), ["simultaneous", "parallel", "steep", "waterline", "spiral", "scallop", "pencil", "rotary", "indexed", "flanks", "roughing", "adaptive", "spiralrough", "facing", "sideways", "drilling", "boring", "threading"]);
   assert.equal(meta.strategies.parallel.fields.length > 5, true);
   assert.equal(meta.defaultMachine.pivot[2], -51.35);
   // The trunnion as it is: B on the table carrying C, swung 90 each way from jaws-up, C without stops.
@@ -286,6 +286,49 @@ test("one operation on its own, and from there down", async () => {
   // "all" starts at the first one out of date and leaves the rest.
   await runJob(`/api/projects/${context.id}/generate`, { index: "all" });
   assert.deepEqual((await ok("GET", `/api/projects/${context.id}`)).operations.map((operation) => operation.state), ["ready", "ready", "ready"]);
+});
+
+test("a toolpath is cleared, one operation's or every one's", async () => {
+  // One operation: its result goes, the ones after it go out of date, the
+  // posted program goes with them.
+  const missing = await ok("POST", `/api/projects/${context.id}/clear`, { index: 7 });
+  assert.match(String(await settle(missing).catch((error) => error)), /No such operation/);
+  await runJob(`/api/projects/${context.id}/clear`, { index: 1 });
+  let project = await ok("GET", `/api/projects/${context.id}`);
+  assert.deepEqual(project.operations.map((operation) => operation.state), ["ready", "new", "stale"]);
+  for (const key of ["letters", "stats", "info", "warnings", "workpiece", "cycles", "generatedAt", "error"]) assert.equal(key in project.operations[1], false, key);
+  assert.equal(project.postedAt, undefined);
+  assert.equal((await call("GET", `/api/projects/${context.id}/operations/1/path`)).status, 404);
+  assert.equal((await call("GET", `/api/projects/${context.id}/operations/1/gcode`)).status, 404);
+  assert.equal((await call("GET", `/api/projects/${context.id}/program`)).status, 404);
+  // Its settings stay.
+  assert.equal(project.operations[1].strategy, "parallel");
+  assert.equal(project.operations[1].stepover, 1);
+  // Everything, and what was cleared comes back the same.
+  await runJob(`/api/projects/${context.id}/clear`, {});
+  project = await ok("GET", `/api/projects/${context.id}`);
+  assert.deepEqual(project.operations.map((operation) => operation.state), ["new", "new", "new"]);
+  assert.equal((await call("GET", `/api/projects/${context.id}/operations/0/path`)).status, 404);
+  await runJob(`/api/projects/${context.id}/generate`, { index: "all" });
+  await runJob(`/api/projects/${context.id}/post`, {});
+  assert.deepEqual((await ok("GET", `/api/projects/${context.id}`)).operations.map((operation) => operation.state), ["ready", "ready", "ready"]);
+});
+
+test("starting a new generate cancels an in-flight or queued generate for the same project", async () => {
+  const first = await ok("POST", `/api/projects/${context.id}/generate`, { index: 0 });
+  const second = await ok("POST", `/api/projects/${context.id}/generate`, { index: 0 });
+  // Poll until both settle.
+  const wait = async (id) => {
+    for (let i = 0; i < 1200; i += 1) {
+      const job = await ok("GET", `/api/jobs/${id}`);
+      if (job.state === "done" || job.state === "cancelled" || job.state === "error") return job;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    throw new Error(`job ${id} timed out`);
+  };
+  const [r1, r2] = await Promise.all([wait(first.id), wait(second.id)]);
+  assert.equal(r1.state, "cancelled", `first job should be cancelled, got ${r1.state}`);
+  assert.equal(r2.state, "done", `second job should succeed, got ${r2.state}`);
 });
 
 test("a project is saved as one file and opened again, whole", async () => {

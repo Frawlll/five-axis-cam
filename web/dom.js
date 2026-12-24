@@ -81,8 +81,9 @@ function axisVisible(key, mode) {
 
 // One setting as a labelled input. Numbers come back as strings so that an
 // empty box stays empty; the engine reads them.
-export function fieldInput(field, value, onChange) {
-  const label = h("label", { class: "field" }, h("span", { class: "field-label" }, field.label, field.unit ? h("span", { class: "unit" }, field.unit) : null));
+export function fieldInput(field, value, onChange, values = null) {
+  const unit = field.key === "stepover" && values?.stepoverMode === "percent" ? "%" : field.unit;
+  const label = h("label", { class: "field" }, h("span", { class: "field-label" }, field.label, unit ? h("span", { class: "unit" }, unit) : null));
   let input;
   if (field.type === "number") {
     input = h("input", { type: "number", step: field.step || "any", min: field.min, max: field.max, value: value === "" || value === undefined || value === null ? "" : value, onInput: () => onChange(input.value === "" ? "" : Number(input.value)) });
@@ -111,11 +112,11 @@ export function formFor(fields, object, onChange) {
   // The two line settings are stored under axis.line once normalised.
   const STORED = { "axis.linePoint": "axis.line.point", "axis.lineDirection": "axis.line.direction" };
   const valueOf = (field) => (STORED[field.key] ? getPath(object, field.key) ?? getPath(object, STORED[field.key]) : getPath(object, field.key));
-  const add = (field) => root.appendChild(fieldInput(field, valueOf(field), (value) => onChange(field.key, value)));
+  const add = (field) => root.appendChild(fieldInput(field, valueOf(field), (value) => onChange(field.key, value), object));
   top.forEach(add);
   for (const group of groups) {
     const set = h("fieldset", { class: "group" }, h("legend", {}, group.label));
-    for (const field of group.fields) set.appendChild(fieldInput(field, valueOf(field), (value) => onChange(field.key, value)));
+    for (const field of group.fields) set.appendChild(fieldInput(field, valueOf(field), (value) => onChange(field.key, value), object));
     root.appendChild(set);
   }
   updateAxisVisibility(root, getPath(object, "axis.mode"));

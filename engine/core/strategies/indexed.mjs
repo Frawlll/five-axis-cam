@@ -7,6 +7,7 @@
 
 import { normalize } from "../vec.mjs";
 import { toolShape } from "../tool.mjs";
+import { passDirection, oneWayForward } from "./direction.mjs";
 
 function positive(value, name) {
   const number = Number(value);
@@ -51,7 +52,7 @@ export async function indexed({ backend, tool, setup, params, onProgress = () =>
   const stepover = positive(params.stepover, "Stepover");
   const spacing = positive(params.pointSpacing, "Point spacing");
   const cone = Math.cos(((Number(params.coneAngle) || 60) * Math.PI) / 180);
-  const zigzag = params.direction !== "one-way";
+  const direction = passDirection(params);
   const angle = (Number(params.angle) || 0) * (Math.PI / 180);
   const nearest = params.overlap !== "all";
   const zFrom = limit(params.zMin, "From height");
@@ -86,6 +87,10 @@ export async function indexed({ backend, tool, setup, params, onProgress = () =>
     // The drive lines start just outside the model's extent along the
     // direction, so the first surface they meet is the near one.
     const start = Math.min(...ws) - 1;
+    // The rows are cut in order, so the stock not yet cut lies towards +v of
+    // each one: a one-way direction runs them whichever way keeps it on the
+    // side asked for.
+    const oneWay = oneWayForward(direction, u, d, v, params.spindleDirection);
     const drives = new Float32Array(rows * count * 6);
     const place = (uu, vv, w) => [uu * u[0] + vv * v[0] + w * d[0], uu * u[1] + vv * v[1] + w * d[1], uu * u[2] + vv * v[2] + w * d[2]];
     for (let row = 0; row < rows; row += 1) {
@@ -96,7 +101,7 @@ export async function indexed({ backend, tool, setup, params, onProgress = () =>
     }
     const dropped = await backend.drop(shape, drives);
     for (let row = 0; row < rows; row += 1) {
-      const forward = !zigzag || row % 2 === 0;
+      const forward = oneWay === null ? row % 2 === 0 : oneWay;
       const sign = forward ? 1 : -1;
       let run = [];
       const flush = () => {

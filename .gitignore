@@ -10,4 +10,11 @@ data/projects/
 *.obj
 !yourMesh.stl
 
+# Machine CAD (STEP) is large; tools/import-machine.mjs makes the viewer's
+# model from it. Only the rules that cut it into moving groups are kept.
+*.step
+*.stp
+data/machine-models/*
+!data/machine-models/*.parts.json
+
 node_modules/

@@ -121,6 +121,8 @@ export const api = {
   program: (id) => request("GET", `/api/projects/${id}/program`),
   generate: (id, index, onward = false) => request("POST", `/api/projects/${id}/generate`, { index, onward }),
   post: (id) => request("POST", `/api/projects/${id}/post`, {}),
+  // Without an index, every operation.
+  clear: (id, index) => request("POST", `/api/projects/${id}/clear`, { index }),
   job: (id) => request("GET", `/api/jobs/${id}`),
   jobs: () => request("GET", "/api/jobs"),
 };
@@ -132,7 +134,7 @@ export function waitForJob(id, onTick) {
       try {
         const job = await api.job(id);
         if (onTick) onTick(job);
-        if (job.state === "done") resolve(job);
+        if (job.state === "done" || job.state === "cancelled") resolve(job);
         else if (job.state === "error") reject(new Error(job.error || "The job failed."));
         else setTimeout(poll, 200);
       } catch (error) {

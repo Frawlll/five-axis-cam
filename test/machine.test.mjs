@@ -72,10 +72,24 @@ test("every gap in a machine record is named, not guessed", () => {
   words.linear.Z = { min: 0, max: 10, maxFeed: "fast" };
   words.rapidFeed = "";
   words.spindleMax = "";
+  words.spindleGap = -5;
+  words.spindleDiameter = -2;
   assert.ok(machineIssues(words).some((issue) => /numeric angle limits/.test(issue)));
   assert.ok(machineIssues(words).some((issue) => /Z needs a maximum feed/.test(issue)));
   assert.ok(machineIssues(words).some((issue) => /needs a rapid feed/.test(issue)));
   assert.ok(machineIssues(words).some((issue) => /maximum spindle speed/.test(issue)));
+  assert.ok(machineIssues(words).some((issue) => /collet to the spindle/.test(issue)));
+  assert.ok(machineIssues(words).some((issue) => /spindle nose diameter/.test(issue)));
+  // Left blank or out, the nose is not checked: nothing is said of it.
+  const nose = defaultMachine();
+  nose.spindleGap = "";
+  nose.spindleDiameter = "";
+  assert.ok(!machineIssues(nose).some((issue) => /spindle/i.test(issue)));
+  nose.spindleDiameter = 65;
+  nose.spindleGap = 12.5;
+  const ready = normalizeMachine(nose);
+  close(ready.spindleGap, 12.5, 1e-9);
+  close(ready.spindleDiameter, 65, 1e-9);
   assert.throws(() => normalizeMachine(broken), /not set up/);
 });
 

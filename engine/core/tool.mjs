@@ -19,6 +19,9 @@ export const TOOL_TYPES = ["flat", "ball", "bull", "taperball", "taper", "chamfe
 // how far up from the collet the tool is drawn and checked. A tool is so long
 // from its tip: tip to collet, then this.
 export const HOLDER_LENGTH = 40;
+// How much of the spindle nose above the collet is drawn and checked, from
+// the machine's settings (inMachine).
+export const SPINDLE_LENGTH = 60;
 const MAX_PRIMITIVES = 24;
 
 function positive(value, name) {
@@ -96,6 +99,21 @@ export function toolIssues(input) {
   }
 }
 
+// The tool as it hangs in a machine: the spindle nose above the collet, when
+// the machine says how wide it is and how far above the collet it stands.
+// The nose is checked against the part like the holder is.
+export function inMachine(tool, machine = null) {
+  const gap = Math.max(0, Number(machine && machine.spindleGap) || 0);
+  const diameter = Number(machine && machine.spindleDiameter) || 0;
+  return diameter > 0 ? { ...tool, spindle: { gap, diameter } } : { ...tool, spindle: null };
+}
+
+// From the tool tip up to the spindle nose: tip to collet, the holder above
+// it, and the gap between the collet and the spindle.
+export function toolLength(tool) {
+  return tool.stickout + tool.holderLength + (tool.spindle ? tool.spindle.gap : 0);
+}
+
 // Radius of the cutting profile at height h above the tip.
 export function radiusAtFlute(tool, radius = tool.diameter / 2) {
   if (tool.type === "taperball") {
@@ -113,7 +131,10 @@ export function profileRadius(tool, height) {
   const h = height;
   const R = tool.radius;
   const shank = tool.shankDiameter / 2;
-  if (h >= tool.flute) return h <= tool.stickout ? shank : tool.holderDiameter / 2;
+  if (h >= tool.flute) {
+    if (h <= tool.stickout) return shank;
+    return tool.spindle && h >= toolLength(tool) ? tool.spindle.diameter / 2 : tool.holderDiameter / 2;
+  }
   switch (tool.type) {
     case "ball": {
       // The sphere up to its equator, the cylinder of the same radius above it.
@@ -134,7 +155,9 @@ export function profileRadius(tool, height) {
         const d = h - rb;
         return Math.sqrt(Math.max(0, rb * rb - d * d));
       }
-      return rb * Math.cos(angle) + (h - tangent) * Math.tan(angle);
+      // The taper ends where it is as wide as the shank; above that the
+      // flutes are the shank's width.
+      return Math.min(rb * Math.cos(angle) + (h - tangent) * Math.tan(angle), taperTop(tool));
     }
     case "taper":
     case "chamfer":
@@ -155,6 +178,11 @@ export function profileClearance(tool, d, a) {
   const rho = Math.sqrt(Math.max(0, d[0] * d[0] + d[1] * d[1] + d[2] * d[2] - h * h));
   if (h < 0) return Math.hypot(h, rho);
   return rho - profileRadius(tool, h);
+}
+
+// The radius a tapered ball's cone is cut off at: the shank's.
+function taperTop(tool) {
+  return Math.max(tool.shankDiameter / 2 || 0, tool.tipRadius * Math.cos(rad(tool.taperAngle)));
 }
 
 function frustum(h0, r0, h1, r1, part) {
@@ -193,7 +221,11 @@ export function toolPrimitives(tool) {
     const angle = rad(tool.taperAngle);
     const tangent = rb * (1 - Math.sin(angle));
     list.push(sphere(rb, rb, PART.TIP));
-    list.push(frustum(tangent, rb * Math.cos(angle), flute, profileRadius(tool, flute), PART.FLUTE));
+    const top = taperTop(tool);
+    // Where the cone has widened to the shank; from there up it is a cylinder.
+    const end = Math.max(tangent, Math.min(flute, tangent + (top - rb * Math.cos(angle)) / Math.tan(angle)));
+    list.push(frustum(tangent, rb * Math.cos(angle), end, top, PART.FLUTE));
+    if (flute > end + 1e-6) list.push(frustum(end, top, flute, top, PART.FLUTE));
   } else if (tool.type === "taper" || tool.type === "chamfer") {
     const slope = Math.tan(rad(tool.taperAngle));
     const full = (R - tool.tipRadius) / slope;
@@ -214,6 +246,10 @@ export function toolPrimitives(tool) {
   }
   if (tool.stickout > flute + 1e-6) list.push(frustum(flute, shank, tool.stickout, shank, PART.HOLDER));
   list.push(frustum(tool.stickout, holder, tool.stickout + tool.holderLength, holder, PART.HOLDER));
+  if (tool.spindle) {
+    const base = toolLength(tool);
+    list.push(frustum(base, tool.spindle.diameter / 2, base + SPINDLE_LENGTH, tool.spindle.diameter / 2, PART.HOLDER));
+  }
   return list;
 }
 
@@ -244,7 +280,9 @@ export function contactTip(tool, axis, normal, point, stock = 0) {
   const along = n[0] * axis[0] + n[1] * axis[1] + n[2] * axis[2];
   // The round end has no point whose normal leans more than a right angle from the tool's way.
   if (!(along > 1e-6)) return null;
-  const ring = tool.radius - corner;
+  // A tapered ball's tip sphere is on the axis; a ballnose's or a bull
+  // nose's corner ring is not.
+  const ring = tool.type === "taperball" ? 0 : tool.radius - corner;
   let ex = n[0] - along * axis[0];
   let ey = n[1] - along * axis[1];
   let ez = n[2] - along * axis[2];

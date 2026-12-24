@@ -9,6 +9,7 @@ import { postOperation, postProgram } from "../engine/core/post.mjs";
 import { normalizeMachine } from "../engine/core/machine.mjs";
 import { toolShape } from "../engine/core/tool.mjs";
 import { deflateSync, inflateSync } from "node:zlib";
+import { rm } from "node:fs/promises";
 
 // Stats as plain numbers that survive JSON.
 const publicStats = (stats) => {
@@ -19,6 +20,13 @@ const publicStats = (stats) => {
   out.machine = stats.machine ? { min: stats.machine.min, max: stats.machine.max } : undefined;
   return JSON.parse(JSON.stringify(out));
 };
+
+class CancelledError extends Error {
+  constructor() {
+    super("Cancelled");
+    this.cancelled = true;
+  }
+}
 
 export class Jobs {
   constructor({ store, backend, onModelChange }) {
@@ -45,8 +53,26 @@ export class Jobs {
   }
 
   enqueue(type, payload) {
+    if (type === "generate" && payload.projectId) {
+      // Cancel any queued or running generate jobs for this project so the
+      // new request takes over immediately instead of piling up behind them.
+      const now = Date.now();
+      this.queue = this.queue.filter((queued) => {
+        if (queued.type === "generate" && queued.projectId === payload.projectId) {
+          queued.cancelled = true;
+          queued.state = "cancelled";
+          queued.label = "Cancelled";
+          queued.finished = now;
+          return false;
+        }
+        return true;
+      });
+      if (this.running && this.running.type === "generate" && this.running.projectId === payload.projectId) {
+        this.running.cancelled = true;
+      }
+    }
     this.counter += 1;
-    const job = { id: String(this.counter), type, payload, projectId: payload.projectId, state: "queued", progress: 0, label: "Queued", error: null, started: null, finished: null };
+    const job = { id: String(this.counter), type, payload, projectId: payload.projectId, state: "queued", progress: 0, label: "Queued", error: null, started: null, finished: null, cancelled: false };
     this.jobs.set(job.id, job);
     if (this.jobs.size > 60) this.jobs.delete(this.jobs.keys().next().value);
     this.queue.push(job);
@@ -61,19 +87,27 @@ export class Jobs {
     job.state = "running";
     job.started = Date.now();
     const progress = (fraction, label) => {
+      if (job.cancelled) throw new CancelledError();
       job.progress = Math.max(0, Math.min(1, fraction));
       if (label) job.label = label;
     };
     try {
+      if (job.cancelled) throw new CancelledError();
       await this[job.type](job, progress);
+      if (job.cancelled) throw new CancelledError();
       job.state = "done";
       job.progress = 1;
       job.label = "Done";
     } catch (error) {
-      job.state = "error";
-      job.error = error.message;
-      job.label = "Failed";
-      console.error(`Job ${job.id} (${job.type}) failed:`, error);
+      if (error && error.cancelled) {
+        job.state = "cancelled";
+        job.label = "Cancelled";
+      } else {
+        job.state = "error";
+        job.error = error.message;
+        job.label = "Failed";
+        console.error(`Job ${job.id} (${job.type}) failed:`, error);
+      }
     } finally {
       job.finished = Date.now();
       this.running = null;
@@ -169,6 +203,7 @@ export class Jobs {
           },
           onProgress: (fraction, label) => progress(Number.isInteger(index) && !onward ? fraction : (at + fraction) / project.operations.length, `${operation.name}: ${label}`),
         });
+        if (job.cancelled) throw new CancelledError();
         await this.store.writeBinary(this.store.operationFile(project.id, at, "path"), packToolpath(result.toolpath, letters));
         if (result.stockAfter) await this.store.writeBinary(this.store.operationFile(project.id, at, "stock"), result.stockAfter);
         if (result.solidAfter) await this.store.writeBinary(this.store.operationFile(project.id, at, "solid"), deflateSync(Buffer.from(result.solidAfter)));
@@ -186,6 +221,7 @@ export class Jobs {
         else delete operation.cycles;
         operation.generatedAt = new Date().toISOString();
       } catch (error) {
+        if (error && error.cancelled) throw error;
         operation.state = "error";
         operation.error = error.message;
         await this.store.saveProject(project);
@@ -215,6 +251,31 @@ export class Jobs {
     if (!tool) throw new Error("The operation's tool is not in the tool library.");
     const setup = operation.workpiece ? { ...operation.workpiece, radialLeave: Number(operation.stockLeave) || 0, axialLeave: Number(operation.axialLeave) || 0 } : { radialLeave: 0, axialLeave: 0, stock: { min: [0, 0, 0], max: [0, 0, 0] }, model: { min: [0, 0, 0], max: [0, 0, 0] } };
     return postOperation(toolpath, { machine, tool, operation, setup });
+  }
+
+  // Throws away what was generated: every operation's (no index in the
+  // job) or one operation's, settings untouched. The operations after a
+  // cleared one were cut into the stock it left, so they go out of date;
+  // the posted program goes with the toolpaths.
+  async clear(job, progress) {
+    const project = await this.store.project(job.projectId);
+    const all = !Number.isInteger(job.payload.index);
+    const first = all ? 0 : job.payload.index;
+    if (!all && !project.operations[first]) throw Object.assign(new Error("No such operation."), { status: 404 });
+    for (const [at, operation] of project.operations.entries()) {
+      if (at < first) continue;
+      if (all || at === first) {
+        for (const part of ["path", "stock", "solid", "gcode"]) await rm(this.store.operationFile(project.id, at, part), { force: true });
+        for (const key of ["letters", "stats", "info", "warnings", "workpiece", "cycles", "generatedAt", "error"]) delete operation[key];
+        operation.state = "new";
+      } else if (operation.state === "ready") {
+        operation.state = "stale";
+      }
+    }
+    await rm(this.store.programFile(project.id), { force: true });
+    for (const key of ["postedAt", "cycleTime", "warnings"]) delete project[key];
+    await this.store.saveProject(project);
+    progress(1, "Cleared");
   }
 
   // The whole program: every operation in order, with tool changes.

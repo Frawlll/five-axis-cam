@@ -4,7 +4,7 @@
 // inverse time feeds, drilling cycles and travel checks.
 
 import { carried, normalizeMachine, rotaryTime, toMachine, travelReport } from "./machine.mjs";
-import { normalizeTool } from "./tool.mjs";
+import { inMachine, normalizeTool, toolLength } from "./tool.mjs";
 import { MOVE, formatTime } from "./path.mjs";
 
 const COOLANT = { flood: ["M8", "M9"], mist: ["M7", "M9"], air: ["M7", "M9"], off: [null, null] };
@@ -71,7 +71,7 @@ function peckMoves(cycle, top, d, feed) {
 // checked against the same tool, holder included.
 export function postOperation(toolpath, { machine: machineInput, tool: toolInput, operation, setup }) {
   const machine = normalizeMachine(machineInput, setup);
-  const tool = normalizeTool(toolInput);
+  const tool = inMachine(normalizeTool(toolInput), machine);
   const options = postOptions(machine, operation);
   const d = options.decimals;
   const lines = [];
@@ -86,7 +86,7 @@ export function postOperation(toolpath, { machine: machineInput, tool: toolInput
   }
   if (machine.table.length) comment(`pivot in work coordinates X${machine.pivot[0].toFixed(3)} Y${machine.pivot[1].toFixed(3)} Z${machine.pivot[2].toFixed(3)}`);
   // The linear travels are checked where the linear axes carry the tool.
-  const length = Number(tool.stickout) + Number(tool.holderLength);
+  const length = toolLength(tool);
   comment(machine.head.length ? "travels checked at the head centre" : `travels checked at the spindle nose, ${(Number.isFinite(length) ? length : 0).toFixed(1)} mm above the tool tip`);
   // Drilling on an untilted part runs plain cycles, which need ordinary
   // length compensation; the program writes G43 rather than G43.4 for it.

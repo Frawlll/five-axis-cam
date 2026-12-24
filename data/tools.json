@@ -4,22 +4,26 @@
   "name": "6 mm ballnose",
   "type": "ball",
   "diameter": 6,
-  "flute": 18,
-  "stickout": 30,
+  "flute": 25,
+  "stickout": 35,
   "number": 1,
-  "holderDiameter": 12,
-  "flutes": 2
+  "holderDiameter": 34,
+  "flutes": 2,
+  "holderLength": 22,
+  "shankDiameter": 6
  },
  {
   "id": "flat10",
   "name": "10 mm flat",
   "type": "flat",
   "diameter": 10,
-  "flute": 25,
-  "stickout": 40,
+  "flute": 50,
+  "stickout": 50,
   "number": 2,
-  "holderDiameter": 20,
-  "flutes": 4
+  "holderDiameter": 34,
+  "flutes": 4,
+  "shankDiameter": 10,
+  "holderLength": 22
  },
  {
   "id": "bull6",
@@ -30,8 +34,9 @@
   "stickout": 30,
   "number": 3,
   "cornerRadius": 1,
-  "holderDiameter": 12,
-  "flutes": 2
+  "holderDiameter": 34,
+  "flutes": 2,
+  "holderLength": 22
  },
  {
   "id": "taper6",
@@ -43,7 +48,8 @@
   "number": 4,
   "taperAngle": 5,
   "tipDiameter": 1,
-  "holderDiameter": 12
+  "holderDiameter": 34,
+  "holderLength": 22
  },
  {
   "id": "taperball6",
@@ -55,19 +61,23 @@
   "number": 7,
   "taperAngle": 5,
   "tipDiameter": 6,
-  "holderDiameter": 12
+  "holderDiameter": 34,
+  "holderLength": 22
  },
  {
   "id": "taperball1",
-  "name": "1 mm tapered ball, 3 deg",
+  "name": "1 mm tapered ball, 4.68 deg",
   "type": "taperball",
   "diameter": 1,
-  "flute": 8,
-  "stickout": 20,
+  "flute": 35,
+  "stickout": 50,
   "number": 8,
-  "taperAngle": 3,
+  "taperAngle": 4.68,
   "tipDiameter": 1,
-  "holderDiameter": 10
+  "holderDiameter": 34,
+  "flutes": 2,
+  "shankDiameter": 6.35,
+  "holderLength": 22
  },
  {
   "id": "chamfer10",
@@ -79,7 +89,8 @@
   "number": 5,
   "taperAngle": 45,
   "tipDiameter": 0,
-  "holderDiameter": 20
+  "holderDiameter": 34,
+  "holderLength": 22
  },
  {
   "id": "drill6",
@@ -90,6 +101,21 @@
   "stickout": 40,
   "number": 6,
   "taperAngle": 59,
-  "holderDiameter": 12
+  "holderDiameter": 34,
+  "holderLength": 22
+ },
+ {
+  "id": "tool-my1lwh4p",
+  "number": 9,
+  "name": "Ø6.35 flat",
+  "type": "flat",
+  "diameter": 6.35,
+  "flute": 25,
+  "flutes": 3,
+  "cornerRadius": 1,
+  "tipDiameter": 1,
+  "taperAngle": 3,
+  "stickout": 50,
+  "shankDiameter": 6.35
  }
 ]

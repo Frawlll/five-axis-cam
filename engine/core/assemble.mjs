@@ -20,7 +20,7 @@ import { planLink, planFinal, probeRows, applyProbe, levelProbes, applyLevel, ap
 import { Asking, Columns, toolBox, belowTip } from "./columns.mjs";
 import { PART } from "./cpu-geom.mjs";
 import { toolBasis } from "./cpu-query.mjs";
-import { grownTool, profileRadius, toolShape } from "./tool.mjs";
+import { SPINDLE_LENGTH, grownTool, profileRadius, toolLength, toolShape } from "./tool.mjs";
 
 // The last stretch in to every cut is made at the plunge feed, be it through
 // nothing or through the skin the cut takes off itself: a few stock cells.
@@ -37,7 +37,7 @@ function required(value, name) {
 // to the axis: one tilted reaches that much further below its axis than a
 // vertical one, so a holder skimming over the jaw tips sideways is seen.
 function fixtureHit(tool, tip, axis, fixture) {
-  const span = tool.stickout + tool.holderLength;
+  const span = toolLength(tool) + (tool.spindle ? SPINDLE_LENGTH : 0);
   // How much of its radius a slice reaches above and below the axis: all of
   // it for a horizontal tool, none for a vertical one.
   const reach = Math.sqrt(Math.max(0, 1 - axis[2] * axis[2]));
@@ -47,7 +47,7 @@ function fixtureHit(tool, tip, axis, fixture) {
     // From here the tool is no wider and, the way it points, no lower (or no
     // higher): it is past the chuck.
     if (axis[2] >= 0 ? z - widest * reach > fixture.top : z + widest * reach < fixture.bottom) break;
-    const radius = h <= tool.stickout ? Math.max(profileRadius(tool, h), 0) : tool.holderDiameter / 2;
+    const radius = Math.max(profileRadius(tool, h), 0);
     if (z - radius * reach > fixture.top || z + radius * reach < fixture.bottom) continue;
     const x = tip[0] + axis[0] * h;
     const y = tip[1] + axis[1] * h;
@@ -253,7 +253,7 @@ export async function assemble({ backend, tool, machine, setup, passes, params, 
   }
   const fixture = setup ? setup.fixture : null;
   if (fixture) {
-    const span = tool.stickout + tool.holderLength;
+    const span = toolLength(tool) + (tool.spindle ? SPINDLE_LENGTH : 0);
     for (let k = 0; k < total; k += 1) {
       if (!valid[k]) continue;
       const tip = [poses[k * 6], poses[k * 6 + 1], poses[k * 6 + 2]];

@@ -15,7 +15,7 @@ import { createBackend, solidLayout } from "../engine/core/backend.mjs";
 import { loadModel, orient, placeOnTable, vertexNormals, bounds } from "../engine/core/mesh.mjs";
 import { defaultMachine, machineIssues } from "../engine/core/machine.mjs";
 import { describeSetup } from "../engine/core/setup.mjs";
-import { TOOL_TYPES, toolIssues, toolShape } from "../engine/core/tool.mjs";
+import { TOOL_TYPES, normalizeTool, toolIssues, toolShape } from "../engine/core/tool.mjs";
 import { STRATEGIES, WORKPIECE_FIELDS } from "../engine/core/strategies/index.mjs";
 import { AXIS_MODES } from "../engine/core/toolaxis.mjs";
 import { ORIGIN_CHOICES } from "../engine/core/setup.mjs";
@@ -182,7 +182,7 @@ async function handleApi(req, res, url) {
       const shapes = {};
       for (const tool of await store.tools()) {
         try {
-          shapes[tool.id] = toolShape(tool);
+          shapes[tool.id] = toolShape(normalizeTool(tool));
         } catch {
           // A tool that cannot be built is reported when an operation uses it.
         }
@@ -321,6 +321,12 @@ async function handleApi(req, res, url) {
       await store.project(id);
       const body = await readJson(req);
       return send(res, 200, jobs.enqueue("generate", { projectId: id, index: body.index === undefined || body.index === "all" ? "all" : Number(body.index), onward: body.onward === true }));
+    }
+    if (parts[2] === "clear" && method === "POST") {
+      await store.project(id);
+      const body = await readJson(req);
+      // Without an index, every operation.
+      return send(res, 200, jobs.enqueue("clear", { projectId: id, index: Number.isInteger(body.index) ? body.index : null }));
     }
     if (parts[2] === "post" && method === "POST") {
       await store.project(id);
@@ -475,12 +481,15 @@ async function importProject(buffer) {
   return { project, notes };
 }
 
-// The page and its libraries, and the engine's pure modules (tools and
-// kinematics) so the browser can use the same code for suggestions.
+// The page and its libraries, the engine's pure modules (tools and
+// kinematics) so the browser can use the same code for suggestions, and the
+// machines' CAD models (tools/import-machine.mjs) for the viewer.
 async function serveStatic(req, res, url) {
   let file = decodeURIComponent(url.pathname);
   if (file === "/") file = "/index.html";
-  const base = file.startsWith("/lib/") || file.startsWith("/engine/") ? root : join(root, "web");
+  const models = "/machine-models/";
+  if (file.startsWith(models)) file = `/${file.slice(models.length)}`;
+  const base = url.pathname.startsWith(models) ? join(DATA, "machine-models") : file.startsWith("/lib/") || file.startsWith("/engine/") ? root : join(root, "web");
   const target = resolve(base, `.${file}`);
   if (!target.startsWith(base + sep)) throw new HttpError(403, "Forbidden.");
   if (!existsSync(target) || (await fs.stat(target)).isDirectory()) throw new HttpError(404, "Not found.");

@@ -10,6 +10,7 @@
 import { AxisController, normalizeAxisOptions } from "../toolaxis.mjs";
 import { grownTool, toolShape } from "../tool.mjs";
 import { indexRoughing } from "./indexing.mjs";
+import { passDirection, oneWayForward, heldAxis } from "./direction.mjs";
 
 function positive(value, name) {
   const number = Number(value);
@@ -43,7 +44,7 @@ export const ROUGHING_DEFAULTS = {
 
 // The stock map widened by the tool radius: the highest stock anywhere
 // under the tool when its centre is at a point.
-function widenedStock(backend, radius) {
+export function widenedStock(backend, radius) {
   const s = backend.stock;
   const { nx, ny } = s;
   const reach = Math.ceil(radius / Math.min(s.dx, s.dy));
@@ -83,7 +84,6 @@ export async function roughing({ backend, tool, setup, params, machine = null, o
   const rampLength = nonNegative(params.rampLength, "Ramp length");
   const rampFeed = Math.min(100, positive(params.rampFeed === undefined ? 50 : params.rampFeed, "Ramp feed")) / 100;
   const angle = Number(params.angle) || 0;
-  const oneWay = params.direction === "one-way";
   const bounds = backend.bounds;
   const stock = setup.stock;
   const reach = Math.hypot(bounds.max[0] - bounds.min[0], bounds.max[1] - bounds.min[1], bounds.max[2] - bounds.min[2]) + 2;
@@ -169,6 +169,10 @@ export async function roughing({ backend, tool, setup, params, machine = null, o
     });
   };
 
+  // The rows of a layer are cut in order, so the stock not yet cut lies
+  // towards +across of each one: a one-way layer runs whichever way keeps
+  // it on the side the direction asked for.
+  const oneWay = oneWayForward(passDirection(params), [along[0], along[1], 0], heldAxis(params.axis, [0, 0, 1]), [across[0], across[1], 0], params.spindleDirection);
   const passes = [];
   let leftBehind = 0;
   for (let index = 0; index < levels.length; index += 1) {
@@ -178,7 +182,7 @@ export async function roughing({ backend, tool, setup, params, machine = null, o
     const candidates = [];
     for (let row = 0; row < rows; row += 1) {
       const v = v0 + row * rowStep;
-      const forward = !oneWay || row % 2 === 0;
+      const forward = oneWay === null ? row % 2 === 0 : oneWay;
       for (let step = 0; step < count; step += 1) {
         const col = forward ? step : count - 1 - step;
         const x = u0 + col * colStep;

@@ -40,6 +40,53 @@
   "gaugeLength": 0,
   "linear": {
    "X": {
+    "min": -750,
+    "max": 750,
+    "maxFeed": 10000
+   },
+   "Y": {
+    "min": -375,
+    "max": 375,
+    "maxFeed": 10000
+   },
+   "Z": {
+    "min": 0,
+    "max": 250,
+    "maxFeed": 10000
+   }
+  },
+  "maxFeed": 8000,
+  "rapidFeed": 12000,
+  "spindleMax": 24000,
+  "rtcp": true,
+  "windup": 540,
+  "post": {
+   "decimals": 3,
+   "lineNumbers": false,
+   "programNumber": 1,
+   "safetyBlock": true,
+   "workOffset": 54,
+   "coolant": "off",
+   "modal": false,
+   "inverseTime": false,
+   "returnHome": false,
+   "cycles": true
+  }
+ },
+ {
+  "id": "machine-my1luozn",
+  "name": "3 axis",
+  "notes": "",
+  "structure": "3-axis",
+  "rotaries": [],
+  "pivot": [
+   0,
+   0,
+   -51.35
+  ],
+  "gaugeLength": 0,
+  "linear": {
+   "X": {
     "min": -300,
     "max": 300,
     "maxFeed": 10000
@@ -55,15 +102,18 @@
     "maxFeed": 10000
    }
   },
-  "maxFeed": 10000,
-  "rapidFeed": 20000,
+  "maxFeed": 8000,
+  "rapidFeed": 8000,
   "spindleMax": 24000,
-  "rtcp": true,
+  "spindleGap": 0,
+  "spindleDiameter": "",
+  "rtcp": false,
+  "windup": 540,
   "post": {
    "decimals": 3,
    "lineNumbers": false,
    "programNumber": 1,
-   "safetyBlock": true,
+   "safetyBlock": false,
    "workOffset": 54,
    "coolant": "off",
    "modal": false,

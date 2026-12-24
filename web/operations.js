@@ -4,6 +4,7 @@
 import { api } from "./api.js";
 import { app } from "./app.js";
 import { h, button, formFor, getPath, setPath, updateAxisVisibility, formatTime, downloadText } from "./dom.js";
+import { analyzeMesh, planOperations } from "./wizard.js";
 // The engine's own tool maths, served to the page as is.
 import { stepoverForScallop } from "/engine/core/tool.mjs";
 
@@ -20,9 +21,12 @@ function suggestions(strategy, tool) {
   const ball = ["ball", "bull", "taperball"].includes(tool.type);
   const finish = ball ? Math.min(2, Math.max(0.05, stepoverForScallop(tool, 0.01))) : round(diameter * 0.5);
   if (strategy === "roughing" || strategy === "sideways") return { stepdown: round(diameter * 0.35), stepover: round(diameter * 0.5), pointSpacing: 1 };
+  if (strategy === "adaptive") return { stepdown: round(Math.min(diameter, Number(tool.flute) || diameter)), stepover: round(diameter * 0.15), pointSpacing: 1 };
+  if (strategy === "spiralrough") return { stepdown: round(diameter * 0.35), stepover: round(diameter * 0.4), pointSpacing: 1 };
+  if (strategy === "boring") return { diameter: round(diameter * 1.5), stepover: round(diameter * 0.3), pitch: round(Math.max(0.1, diameter * 0.1)) };
   if (strategy === "facing") return { stepdown: 0.5, stepover: round(diameter * 0.7) };
   if (strategy === "waterline") return { stepdown: round(Math.max(0.1, Math.min(finish * 2, 1))) };
-  if (["simultaneous", "parallel", "steep", "spiral", "indexed", "flanks"].includes(strategy)) return { stepover: finish };
+  if (["simultaneous", "parallel", "steep", "spiral", "scallop", "indexed", "flanks"].includes(strategy)) return { stepover: finish };
   return {};
 }
 
@@ -39,9 +43,9 @@ export function renderOperations(panel) {
   const defaultToolFor = (strategy) => {
     const tools = state.tools;
     const type = (id) => tools.filter((tool) => tool.type === id).sort((a, b) => Number(b.diameter) - Number(a.diameter))[0];
-    if (strategy === "roughing" || strategy === "facing" || strategy === "sideways") return type("flat") || type("bull") || tools.slice().sort((a, b) => Number(b.diameter) - Number(a.diameter))[0];
+    if (["roughing", "adaptive", "spiralrough", "facing", "sideways", "boring", "threading"].includes(strategy)) return type("flat") || type("bull") || tools.slice().sort((a, b) => Number(b.diameter) - Number(a.diameter))[0];
     if (strategy === "drilling") return type("drill") || tools[0];
-    const earlier = [...project.operations].reverse().find((operation) => operation.toolId && !["roughing", "facing", "sideways", "drilling"].includes(operation.strategy));
+    const earlier = [...project.operations].reverse().find((operation) => operation.toolId && !["roughing", "adaptive", "spiralrough", "facing", "sideways", "drilling", "boring", "threading"].includes(operation.strategy));
     if (earlier) return tools.find((tool) => tool.id === earlier.toolId) || null;
     const fine = tools.filter((tool) => ["ball", "taperball", "bull"].includes(tool.type)).sort((a, b) => Number(a.diameter) - Number(b.diameter))[0];
     return fine || tools[0] || null;
@@ -91,6 +95,22 @@ export function renderOperations(panel) {
       }
     }
     await app.runJob(() => api.generate(project.id, request, onward));
+  };
+
+  // Throws away what was generated; the settings stay as they are.
+  const hasResult = (operation) => operation.state !== "new";
+  const clearOne = async (index) => {
+    const operation = project.operations[index];
+    if (!operation || !hasResult(operation)) return;
+    const later = project.operations.length - index - 1;
+    const note = later ? ` The ${later} operation${later > 1 ? "s" : ""} after it, cut into the stock it left, go${later > 1 ? "" : "es"} out of date.` : "";
+    if (!window.confirm(`Clear the toolpath of "${operation.name}"?${note}`)) return;
+    await app.runJob(() => api.clear(project.id, index));
+  };
+  const clearAll = async () => {
+    if (!project.operations.some(hasResult)) return;
+    if (!window.confirm("Clear every toolpath and the posted program? The operations and their settings stay.")) return;
+    await app.runJob(() => api.clear(project.id, null));
   };
 
   const move = (from, to) => {
@@ -151,20 +171,32 @@ export function renderOperations(panel) {
     }
 
     let saveTimer = null;
-    // Any change invalidates this operation and the ones after it.
+    // A setting changed: this operation and the ones after it go out of
+    // date. The 3D view is touched only when a toolpath that was drawn went
+    // out of date; typing into one not generated yet changes nothing there.
     const edited = () => {
       clearTimeout(saveTimer);
       saveTimer = setTimeout(async () => {
         await app.changed({ invalidateFrom: index, render: false });
-        await app.refreshScene();
+        if (app.staleDropped) await app.refreshScene();
       }, 400);
+    };
+    // A change that draws the form again (a new type or tool).
+    const redrawn = async () => {
+      await app.changed({ invalidateFrom: index });
+      if (app.staleDropped) await app.refreshScene();
+    };
+    // A change that alters nothing but the record: saved, nothing more.
+    const renamed = () => {
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(() => app.changed({ render: false }), 400);
     };
 
     const head = h("div", { class: "row" },
       h("label", { class: "field" }, h("span", { class: "field-label" }, "Name"), h("input", { type: "text", value: operation.name, onInput: (event) => {
         operation.name = event.target.value;
         title.querySelector(".op-name").textContent = `${index + 1}. ${operation.name || definition.title}`;
-        edited();
+        renamed();
       } })),
       h("label", { class: "field" }, h("span", { class: "field-label" }, "Type"), h("select", { onChange: (event) => {
         const next = meta.strategies[event.target.value];
@@ -172,7 +204,7 @@ export function renderOperations(panel) {
           if (!["id", "name", "toolId", "state"].includes(key)) delete operation[key];
         });
         Object.assign(operation, clone(next.defaults), { strategy: event.target.value });
-        app.changed({ invalidateFrom: index });
+        redrawn();
       } }, Object.entries(meta.strategies).map(([id, item]) => h("option", { value: id, selected: id === operation.strategy }, item.title)))),
       h("label", { class: "field" }, h("span", { class: "field-label" }, "Tool"), h("select", { onChange: (event) => {
         operation.toolId = event.target.value || null;
@@ -181,19 +213,113 @@ export function renderOperations(panel) {
         for (const [key, value] of Object.entries(suggestions(operation.strategy, picked))) {
           if (getPath(operation, key) === getPath(definition.defaults, key) || getPath(operation, key) === undefined) setPath(operation, key, value);
         }
-        app.changed({ invalidateFrom: index });
+        redrawn();
       } }, h("option", { value: "", selected: !tool }, "Choose a tool"), [...state.tools].sort((a, b) => Number(a.number) - Number(b.number)).map((item) => h("option", { value: item.id, selected: item.id === operation.toolId }, `T${item.number}  ${item.name}`)))),
       tool ? button("Fit settings to tool", () => {
-        Object.assign(operation, suggestions(operation.strategy, tool));
-        app.changed({ invalidateFrom: index });
+        const fitted = suggestions(operation.strategy, tool);
+        if (operation.stepoverMode === "percent" && fitted.stepover && Number(tool.diameter) > 0) {
+          fitted.stepover = round((fitted.stepover / Number(tool.diameter)) * 100);
+        }
+        Object.assign(operation, fitted);
+        redrawn();
       }, { class: "small", title: "Stepover and stepdown that suit this tool" }) : null,
     );
     box.appendChild(head);
     box.appendChild(h("p", { class: "hint" }, definition.help));
 
-    const form = formFor(definition.fields, operation, (key, value) => {
+    const isHoleOp = ["drilling", "boring", "threading"].includes(operation.strategy);
+    if (isHoleOp) {
+      const picking = state.pickingHoles === operation.id;
+      const parseList = (value) => Array.isArray(value)
+        ? value.map((item) => ({ ...item }))
+        : String(value ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
+          const parts = line.split(/[\s,]+/).map(Number);
+          if (parts.length < 2 || !parts.every(Number.isFinite)) return null;
+          if (parts.length === 2) return { x: parts[0], y: parts[1] };
+          if (parts.length === 3) return { x: parts[0], y: parts[1], depth: parts[2] };
+          return { x: parts[0], y: parts[1], top: parts[2], bottom: parts[3] };
+        }).filter(Boolean);
+      const holes = parseList(operation.holes);
+      const togglePick = () => {
+        const next = state.pickingHoles === operation.id ? null : operation.id;
+        state.pickingHoles = next;
+        app.viewer.setPickMode(Boolean(next), (hole) => {
+          if (!hole) return app.toast("Click the inside wall of a round hole on the model.", true);
+          const list = parseList(operation.holes);
+          const existing = list.findIndex((item) => Math.hypot(Number(item.x) - hole.x, Number(item.y) - hole.y) < 0.5);
+          if (existing >= 0) {
+            list.splice(existing, 1);
+            app.toast(`Removed hole at X${hole.x.toFixed(2)} Y${hole.y.toFixed(2)} (${list.length} selected)`);
+          } else {
+            const wasEmpty = list.length === 0;
+            list.push({ x: Number(hole.x.toFixed(3)), y: Number(hole.y.toFixed(3)), top: Number(hole.top.toFixed(3)), bottom: Number(hole.bottom.toFixed(3)) });
+            if (wasEmpty && operation.strategy === "boring") {
+              operation.diameter = round(hole.diameter);
+              operation.depth = round(hole.depth);
+            } else if (wasEmpty && operation.strategy === "drilling" && hole.depth > 0) {
+              operation.depth = round(hole.depth);
+            }
+            app.toast(`Added Ø${hole.diameter.toFixed(2)} mm hole at X${hole.x.toFixed(2)} Y${hole.y.toFixed(2)} (${list.length} selected)`);
+          }
+          operation.holes = list;
+          app.updateHoleHighlights();
+          redrawn();
+        });
+        if (next) app.toast("Click inside holes on the 3D model to select or deselect them.");
+        app.render();
+      };
+      const holeRow = h("div", { class: "row" },
+        button(picking ? "Done picking holes" : "Pick holes on model", togglePick, { class: `${picking ? "primary " : ""}small`, title: "Click inside round holes on the 3D model to add or remove them" }),
+        holes.length ? button("Clear holes", () => {
+          operation.holes = [];
+          app.updateHoleHighlights();
+          redrawn();
+        }, { class: "small" }) : null,
+      );
+      box.appendChild(holeRow);
+      if (holes.length) {
+        const listEl = h("div", { class: "hole-list" },
+          h("div", { class: "hint" }, `${holes.length} hole${holes.length === 1 ? "" : "s"} selected:`),
+          ...holes.map((item, at) => {
+            const zText = Number.isFinite(Number(item.top)) && Number.isFinite(Number(item.bottom))
+              ? `Z ${Number(item.top).toFixed(1)} to ${Number(item.bottom).toFixed(1)}`
+              : Number.isFinite(Number(item.depth)) ? `depth ${Number(item.depth).toFixed(1)}` : "";
+            return h("div", { class: "row", style: { alignItems: "center", gap: "6px", marginTop: "2px" } },
+              h("span", { class: "hint", style: { flex: "1", margin: 0 } }, `${at + 1}. X ${Number(item.x).toFixed(2)}  Y ${Number(item.y).toFixed(2)}${zText ? `  ·  ${zText}` : ""}`),
+              button("×", () => {
+                const next = parseList(operation.holes);
+                next.splice(at, 1);
+                operation.holes = next;
+                app.updateHoleHighlights();
+                redrawn();
+              }, { class: "small", title: "Remove hole" }),
+            );
+          }),
+        );
+        box.appendChild(listEl);
+      } else {
+        box.appendChild(h("p", { class: "hint" }, "No holes selected yet. Click \"Pick holes on model\", then click inside each hole on the 3D part."));
+      }
+    } else if (state.pickingHoles) {
+      state.pickingHoles = null;
+      app.viewer.setPickMode(false);
+    }
+
+    const visibleFields = isHoleOp ? definition.fields.filter((f) => f.key !== "holes") : definition.fields;
+    const form = formFor(visibleFields, operation, (key, value) => {
+      const prevMode = key === "stepoverMode" ? operation.stepoverMode : null;
       setPath(operation, key, value);
+      if (key === "stepoverMode" && prevMode !== value) {
+        if (tool && Number(tool.diameter) > 0 && Number(operation.stepover) > 0) {
+          operation.stepover = value === "percent"
+            ? round((Number(operation.stepover) / Number(tool.diameter)) * 100)
+            : round((Number(operation.stepover) / 100) * Number(tool.diameter));
+        }
+        redrawn();
+        return;
+      }
       if (key === "axis.mode") updateAxisVisibility(form, value);
+      if (key === "holes" || key === "diameter" || key === "depth") app.updateHoleHighlights();
       edited();
     });
     box.appendChild(form);
@@ -228,8 +354,9 @@ export function renderOperations(panel) {
     }
 
     box.appendChild(h("div", { class: "row" },
-      button(operation.state === "ready" ? "Generate again" : "Generate", () => run(index), { class: "primary", disabled: operation.state === "running" }),
-      button("Generate from here down", () => run(index, true), { class: "small", disabled: operation.state === "running" }),
+      button(operation.state === "ready" ? "Recalculate" : "Generate", () => run(index), { class: "primary" }),
+      button("Generate from here down", () => run(index, true), { class: "small" }),
+      button("Clear toolpath", () => clearOne(index), { class: "small", disabled: !hasResult(operation) || operation.state === "running" }),
       button("Download G-code", async () => {
         if (operation.state !== "ready") return app.toast("Generate it first.", true);
         try {
@@ -249,8 +376,113 @@ export function renderOperations(panel) {
   panel.appendChild(h("div", { class: "row" },
     addPick,
     button("Add operation", () => add(addPick.value), { class: "small" }),
-    button(pending ? `Generate all (${pending} to do)` : "Generate all again", () => run(null), { class: "primary", disabled: !project.model || !project.operations.length }),
+    button(state.wizardOpen ? "Close wizard" : "Auto-plan (Wizard)", () => {
+      state.wizardOpen = !state.wizardOpen;
+      app.render();
+    }, { class: `${state.wizardOpen ? "primary " : ""}small`, disabled: !project.model, title: "Analyze the model and stock and automatically create a full set of operations" }),
+    button(pending ? `Generate all (${pending} to do)` : "Recalculate all", () => run(null), { class: "primary", disabled: !project.model || !project.operations.length }),
+    button("Clear all", () => clearAll(), { class: "small", disabled: !project.operations.some(hasResult) }),
   ));
+
+  if (state.wizardOpen && project.model) {
+    const machine = state.machines.find((m) => m.id === project.machineId) || null;
+    const modelKey = `${project.id}:${project.model.triangles}:${project.model.name}`;
+    const positions = app.viewer?.modelObject?.geometry?.attributes?.position?.array || null;
+    // The analysis scans the whole mesh and takes a moment on detailed
+    // parts, so it never runs during the render: the wizard opens at once
+    // with "Analyzing…", the scan runs just after, then the page redraws.
+    if (!positions || state.wizardKey !== modelKey || !state.wizardAnalysis) {
+      panel.appendChild(h("div", { class: "op-card open" },
+        h("div", { class: "op-title" }, h("span", { class: "op-name" }, "Auto CAM Wizard")),
+        h("p", { class: "hint" }, positions ? "Analyzing the model (holes, slopes and stock)…" : "Loading the model geometry…"),
+      ));
+      if (!state.wizardTimer) {
+        const projectId = project.id;
+        state.wizardTimer = setTimeout(() => {
+          state.wizardTimer = null;
+          const live = app.viewer?.modelObject?.geometry?.attributes?.position?.array || null;
+          if (live && state.project?.id === projectId) {
+            try {
+              state.wizardAnalysis = analyzeMesh(live, app.viewer.originShift || [0, 0, 0]);
+            } catch {
+              state.wizardAnalysis = { flatArea: 0, wallArea: 0, curvedArea: 0, undercutArea: 0, totalArea: 0, isCurved: false, hasUndercuts: false, holes: [], holeGroups: [] };
+            }
+            state.wizardKey = modelKey;
+          }
+          if (state.wizardOpen) app.render();
+        }, positions ? 30 : 250);
+      }
+    } else {
+    const analysis = state.wizardAnalysis;
+    const prefs = (state.wizardPrefs = state.wizardPrefs || {
+      roughing: "adaptive",
+      finishing: "auto",
+      includeFacing: true,
+      includeHoles: true,
+      replace: true,
+      generateNow: true,
+    });
+    const isFiveAxis = app.chainOf(machine).length >= 2;
+    const holeSummary = analysis.holeGroups.length
+      ? `${analysis.holes.length} hole${analysis.holes.length === 1 ? "" : "s"} (${analysis.holeGroups.map((g) => `${g.holes.length}× Ø${g.diameter.toFixed(1)} mm`).join(", ")})`
+      : "no round holes detected";
+    const shapeSummary = analysis.hasUndercuts ? "3D with undercuts" : analysis.isCurved ? "3D curved / sloped" : "mostly flat / prismatic";
+    const topMargin = state.setup?.stock && state.setup?.model ? state.setup.stock.max[2] - state.setup.model.max[2] : (Number(project?.setup?.margin?.top) || 0);
+
+    const selectBox = (label, key, choices) => h("label", { class: "field" },
+      h("span", { class: "field-label" }, label),
+      h("select", { onChange: (e) => { prefs[key] = e.target.value; } },
+        choices.map(([val, text]) => h("option", { value: val, selected: prefs[key] === val }, text)),
+      ),
+    );
+    const checkBox = (label, key) => h("label", { class: "check" },
+      h("input", { type: "checkbox", checked: prefs[key] === true, onChange: (e) => { prefs[key] = e.target.checked; } }),
+      h("span", {}, label),
+    );
+
+    const applyWizard = async () => {
+      const planned = planOperations({ project, machine, tools: state.tools, meta, analysis, options: { ...prefs, topMargin }, suggestions });
+      if (!planned.length) return app.toast("No operations were selected in the wizard.", true);
+      if (prefs.replace) {
+        project.operations = planned;
+        state.selected = 0;
+        await app.changed({ invalidateFrom: 0 });
+      } else {
+        const startAt = project.operations.length;
+        project.operations.push(...planned);
+        state.selected = startAt;
+        await app.changed({ invalidateFrom: startAt });
+      }
+      state.wizardOpen = false;
+      app.updateHoleHighlights();
+      app.render();
+      app.toast(`Created ${planned.length} operation${planned.length === 1 ? "" : "s"}. You can tweak any of them below.`);
+      if (prefs.generateNow) await run(null);
+    };
+
+    const wiz = h("div", { class: "op-card open" },
+      h("div", { class: "op-title" }, h("span", { class: "op-name" }, "Auto CAM Wizard")),
+      h("p", { class: "hint" }, `Detected: ${shapeSummary} · ${isFiveAxis ? "5-axis" : "3-axis"} machine · top stock margin ${topMargin.toFixed(1)} mm · ${holeSummary}.`),
+      h("div", { class: "row" },
+        selectBox("Roughing", "roughing", [["adaptive", "Adaptive roughing"], ["roughing", "Roughing (rows)"], ["spiralrough", "Spiral roughing"], ["none", "None"]]),
+        selectBox("Finishing", "finishing", [["auto", "Auto (best for part)"], ["scallop", "Constant scallop"], ["parallel", "Parallel finish"], ["waterline", "Waterline finish"], ["simultaneous", "Simultaneous 5-axis"], ["none", "None"]]),
+      ),
+      h("div", { class: "row" },
+        checkBox("Face top if stock margin > 0", "includeFacing"),
+        checkBox(`Auto-add detected holes (${analysis.holes.length})`, "includeHoles"),
+      ),
+      h("div", { class: "row" },
+        checkBox("Replace existing operations", "replace"),
+        checkBox("Generate toolpaths immediately", "generateNow"),
+      ),
+      h("div", { class: "row" },
+        button("Create & Generate", applyWizard, { class: "primary" }),
+        button("Cancel", () => { state.wizardOpen = false; app.render(); }, { class: "small" }),
+      ),
+    );
+    panel.appendChild(wiz);
+    }
+  }
   if (!project.model) panel.appendChild(h("div", { class: "warn" }, "Load a model on the Model tab before generating."));
   if (!project.operations.length) panel.appendChild(h("p", { class: "hint" }, "No operations yet. A part usually starts with roughing or facing and ends with a finishing operation."));
   project.operations.forEach((operation, index) => panel.appendChild(card(operation, index)));

@@ -1,0 +1,27 @@
+{
+ "step": "C:/Users/rfraw/Downloads/corrected 5 axis.step",
+ "drop": "DIN 912|Socket Head Screw|BSHCS",
+ "cell": 2,
+ "heavy": 8000,
+ "pivot": {
+  "b": ["Left Side shaft", "Right Hand bearing rod"],
+  "c": "chuck body"
+ },
+ "spindle": { "assembly": "Body2 \\(1\\)-prismatic" },
+ "jaws": "^Jaw",
+ "rules": [
+  { "group": "zslide", "assembly": "Z Slide", "name": "HGR20R|^SOLID$" },
+  { "group": "spindle", "assembly": "Z Slide|Body2 \\(1\\)-prismatic" },
+  { "group": "bed", "assembly": "Bottom Structure|Gantry Structure|X CARRIAGE" },
+  { "group": "x", "assembly": "DSG16H Ball Nut Housing" },
+  { "group": "y", "assembly": "Y Axis", "name": "Fixture plate" },
+  { "group": "y", "assembly": "Y Axis", "name": "^HGH20", "min": [null, null, -190], "max": [null, null, -150] },
+  { "group": "y", "assembly": "Y Axis", "name": "^SOLID$", "min": [-2100, null, null], "max": [-1900, null, null] },
+  { "group": "x", "assembly": "Y Axis" },
+  { "group": "c", "assembly": "A and C", "name": "^Jaw|chuck body|Chuck tightener|Chuck drive rod|C Axis Bearning rod nut|A Axis Pulley" },
+  { "group": "b", "assembly": "A and C", "name": "C Axis Plate|C plate attachement|Right Hand Bearning rod nut|Right Hand bearing rod|Left Side shaft|120T pulley|C axis stepper motor|Pulley 15T" },
+  { "group": "b", "assembly": "A and C", "name": "^$", "max": [null, 715, null] },
+  { "group": "b", "assembly": "A and C", "name": "^$", "min": [-2046, 798, -110], "max": [-1966, 878, -55] },
+  { "group": "y", "assembly": "A and C" }
+ ]
+}

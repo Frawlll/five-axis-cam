@@ -106,12 +106,16 @@ export function renderMachines(panel) {
   };
 
   const save = async (machine) => {
+    // Whether the machine's settings moved: what was generated against the old ones is out of date.
+    const before = JSON.stringify(state.machines.find((item) => item.id === machine.id));
     const list = state.machines.some((item) => item.id === machine.id) ? state.machines.map((item) => (item.id === machine.id ? machine : item)) : [...state.machines, machine];
     try {
       await api.saveMachines(list);
       state.machines = list;
       if (project && project.machineId !== machine.id) {
         project.machineId = machine.id;
+        await app.changed({ invalidateFrom: 0 });
+      } else if (project && before !== JSON.stringify(machine)) {
         await app.changed({ invalidateFrom: 0 });
       }
       await app.refreshScene();
@@ -272,15 +276,26 @@ export function renderMachines(panel) {
         h("details", {}, h("summary", {}, "How to find the pivot"),
           h("p", { class: "hint" }, "Set the work zero on the jaw tips (0 above them under Workpiece). Put a pin or a ball in the trunnion centre and jog the tool tip onto its top: the distance below the jaw tips is minus the Z on the screen, less the ball's radius again for a ball. Jog onto the centre at C0 and again at C180: if the two points differ, half way between them is the true centre.")),
       ),
-      h("fieldset", { class: "group" }, h("legend", {}, "4. Travels and feeds"),
+      h("fieldset", { class: "group" }, h("legend", {}, "4. Spindle"),
+        h("p", { class: "hint" }, "The spindle nose above the collet, for the collision check and the tool drawn in the view. Each tool says how far its tip is from its collet and how tall the collet is (Tools); this says what is above that."),
+        field("Collet to spindle", num(machine, "spindleGap", undefined, "0.5"), "Millimetres from the top of the collet nut up to the face of the spindle nose. 0 when the collet sits against the spindle."),
+        (() => {
+          const input = h("input", { type: "number", step: "0.5", min: 0, value: machine.spindleDiameter ?? "", placeholder: "not checked", onInput: (event) => {
+            machine.spindleDiameter = event.target.value === "" ? "" : Number(event.target.value);
+            typed();
+          } });
+          return field("Spindle nose diameter", input, "Millimetres across the spindle nose, the widest part above the collet. Left blank it is not drawn nor checked against the part.");
+        })(),
+      ),
+      h("fieldset", { class: "group" }, h("legend", {}, "5. Travels and feeds"),
         h("table", { class: "list" }, h("tr", {}, ["Axis", "Min", "Max", "Max feed"].map((title) => h("th", {}, title))),
           ...["X", "Y", "Z"].map((axis) => h("tr", {}, h("td", {}, axis), h("td", {}, num(machine.linear[axis], "min")), h("td", {}, num(machine.linear[axis], "max")), h("td", {}, num(machine.linear[axis], "maxFeed"))))),
-        h("p", { class: "hint" }, machine.rotaries.some((rotary) => rotary.mount === "head") ? "Measured from the work zero, and checked at the head's centre, which the linear axes carry: the tool hangs below it by the gauge length." : "Measured from the work zero, and checked at the spindle nose, which stands above the tool tip by the tool's length (tip to collet plus holder height, Tools tab): a long tool needs that much more room above, and reaches that much further below."),
+        h("p", { class: "hint" }, machine.rotaries.some((rotary) => rotary.mount === "head") ? "Measured from the work zero, and checked at the head's centre, which the linear axes carry: the tool hangs below it by the gauge length." : "Measured from the work zero, and checked at the spindle nose, which stands above the tool tip by the tool's length (tip to collet plus the collet's height, Tools tab, plus the collet-to-spindle distance): a long tool needs that much more room above, and reaches that much further below."),
         field("Maximum cutting feed", num(machine, "maxFeed"), "mm/min"),
         field("Rapid feed", num(machine, "rapidFeed"), "mm/min, for the time estimates"),
         field("Maximum spindle speed", num(machine, "spindleMax"), "rpm"),
       ),
-      h("fieldset", { class: "group" }, h("legend", {}, "5. Control"),
+      h("fieldset", { class: "group" }, h("legend", {}, "6. Control"),
         h("label", { class: "check" }, h("input", { type: "checkbox", checked: machine.rtcp !== false, onChange: (event) => {
           machine.rtcp = event.target.checked;
           typed();

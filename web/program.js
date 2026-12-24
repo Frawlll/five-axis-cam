@@ -67,8 +67,8 @@ export async function renderProgram(panel) {
           const tool = state.tools.find((item) => item.id === operation.toolId);
           return tool ? `T${tool.number} ${tool.name}` : "-";
         })()),
-        h("td", {}, operation.stats ? formatTime(operation.stats.time) : "-"),
-        h("td", {}, operation.state === "ready" ? h("a", { href: `/api/projects/${project.id}/operations/${index}/gcode`, download: `${safeName(project.name)} ${index + 1} ${safeName(operation.name)}.nc` }, "this operation") : h("span", { class: "muted" }, "-")),
+        h("td", { class: "nowrap" }, operation.stats ? formatTime(operation.stats.time) : "-"),
+        h("td", { class: "nowrap" }, operation.state === "ready" ? h("a", { href: `/api/projects/${project.id}/operations/${index}/gcode`, download: `${safeName(project.name)} ${index + 1} ${safeName(operation.name)}.nc` }, "this operation") : h("span", { class: "muted" }, "-")),
       )),
     ));
     panel.appendChild(h("h3", {}, "Start of the program"));

@@ -5,7 +5,7 @@
 import { api } from "./api.js";
 import { app } from "./app.js";
 import { h, button, clear } from "./dom.js";
-import { HOLDER_LENGTH } from "/engine/core/tool.mjs";
+import { HOLDER_LENGTH, normalizeTool, profileRadius } from "/engine/core/tool.mjs";
 
 const TYPES = [
   ["flat", "Flat end mill"],
@@ -57,6 +57,13 @@ const modelled = (tool) => {
   const stickout = number(tool.stickout, flute + 20);
   const holder = number(tool.holderLength, HOLDER_LENGTH);
   return { flute, shank: Math.max(0, stickout - flute), holder, total: stickout + holder };
+};
+
+// How far up a tapered ball's cone has widened to the shank.
+const taperEnd = (tool) => {
+  const angle = (tool.taperAngle * Math.PI) / 180;
+  const tangent = tool.tipRadius * (1 - Math.sin(angle));
+  return tangent + (tool.shankDiameter / 2 - tool.tipRadius * Math.cos(angle)) / Math.tan(angle);
 };
 
 const shape = (tool) => {
@@ -125,7 +132,7 @@ export function renderTools(panel) {
           h("td", {}, h("span", { class: `state ${users.some((operation) => operation.state === "ready") ? "ready" : ""}` })),
           numberCell,
           nameCell,
-          h("td", {}, users.length ? `${users.length} operation${users.length > 1 ? "s" : ""}` : h("span", { class: "muted" }, "-")),
+          h("td", { class: "nowrap" }, users.length ? `${users.length} operation${users.length > 1 ? "s" : ""}` : h("span", { class: "muted" }, "-")),
         );
       }),
     ));
@@ -189,7 +196,19 @@ export function renderTools(panel) {
         clear(rowCells.nameCell).append(`${tool.name || "Unnamed"} `, h("span", { class: "muted" }, shape(tool)));
       }
       const { flute, shank, holder, total } = modelled(tool);
-      clear(lengthNote).append("Length in this program: ", h("b", {}, `${total} mm`), " from the tip (", h("span", { class: "muted" }, `flute ${flute} + shank ${shank} + collet/holder ${holder}`), "). That is the tool drawn in the viewer and the tool the toolpaths keep clear of the part; measure it as the tool is set up. Its top is where the holder enters the spindle nose, and the machine's Z travel is checked there.");
+      // How the cutting end is shaped, as the engine has it: a taper's width as it goes up.
+      let shaped = "";
+      try {
+        const full = normalizeTool(tool);
+        if (full.type === "taperball") {
+          shaped = ` The taper runs from Ø${(2 * full.tipRadius).toFixed(2)} at the tip and is as wide as the shank, Ø${full.shankDiameter}, from ${taperEnd(full).toFixed(1)} mm up${flute < taperEnd(full) ? " (beyond the flute length)" : ""}; the flutes above that are the shank's width.`;
+        } else if (full.type === "taper" || full.type === "chamfer") {
+          shaped = ` \u00d8${(2 * profileRadius(full, flute)).toFixed(2)} at the top of the flute.`;
+        }
+      } catch {
+        shaped = "";
+      }
+      clear(lengthNote).append("Length in this program: ", h("b", {}, `${total} mm`), " from the tip (", h("span", { class: "muted" }, `flute ${flute} + shank ${shank} + collet/holder ${holder}`), "). That is the tool drawn in the viewer and the tool the toolpaths keep clear of the part; measure it as the tool is set up. Its top is where the holder enters the spindle nose, and the machine's Z travel is checked there, after the collet-to-spindle distance (Machine).", shaped ? h("span", {}, shaped) : "");
     };
 
     const users = usedBy(tool.id);

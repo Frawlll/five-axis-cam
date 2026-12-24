@@ -17,6 +17,7 @@ import { recentered } from "../emit.mjs";
 import { tiltRange, solveRotaries } from "../machine.mjs";
 import { grownTool, toolShape } from "../tool.mjs";
 import { cross, dot, normalize, rad } from "../vec.mjs";
+import { passDirection, oneWayForward } from "./direction.mjs";
 
 // The lattice is kept under this many nodes, coarsened over the face for a
 // part too large to hold at a millimetre.
@@ -227,7 +228,7 @@ async function cutInto(backend, shape, passes, controller = null) {
 // Resolves the passes, each with its layer number; `volume`, what would be
 // taken off, in cubic millimetres as the lattice sees it; and the model's
 // answers, to pass back as `known`.
-export async function cutFrom({ backend, tool, grown, stock, solid, cells, axis, stepdown, stepover, spacing, rampLength, rampFeed, known = null, layer: firstLayer = 0, onProgress = () => {} }) {
+export async function cutFrom({ backend, tool, grown, stock, solid, cells, axis, stepdown, stepover, spacing, rampLength, rampFeed, direction = "zigzag", spindleDirection = "cw", known = null, layer: firstLayer = 0, onProgress = () => {} }) {
   const lattice = new Lattice(axis, stock, Math.min(1, Math.max(0.5, tool.radius / 2.5)), solid.h);
   const { nu, nv, nw, data, s, h } = lattice;
   const nodes = nu * nv;
@@ -410,15 +411,17 @@ export async function cutFrom({ backend, tool, grown, stock, solid, cells, axis,
     const from = Math.max(0, Math.floor((span - depths[l]) / h) + 1);
     const to = Math.min(nw - 1, Math.floor((span - (l ? depths[l - 1] : 0)) / h + 1e-9));
     const runs = [];
+    const oneWay = oneWayForward(direction, lattice.p, axis, lattice.q, spindleDirection);
     distinct.forEach((iv, row) => {
       const places = good.get(iv);
       if (!places) return;
+      const forward = oneWay === null ? row % 2 === 0 : oneWay;
       let run = [];
       // A stretch of neighbouring points: where the model or the stock left
       // stops the tool in the middle of a row, the pass ends and another
       // begins past it.
       for (let step = 0; step * stride < nu; step += 1) {
-        const iu = row % 2 === 0 ? step * stride : nu - 1 - step * stride;
+        const iu = forward ? step * stride : nu - 1 - step * stride;
         if (!places.has(iu) || !clearAbove(iu, iv, w, iv * nu + iu)) {
           if (run.length >= leastPoints) runs.push(run);
           run = [];
@@ -554,7 +557,7 @@ export async function indexRoughing({ backend, tool, machine, setup, params, pas
     for (let round = 0; (!limit || round < limit) && open.length; round += 1) {
       for (const [at, candidate] of open.entries()) {
         onProgress(0, `Indexing: trying direction ${at + 1} of ${open.length}`);
-        candidate.plan = await cutFrom({ backend, tool, grown, stock: setup.stock, solid, cells, axis: candidate.axis, stepdown, stepover, spacing, rampLength: Number(params.rampLength) || 0, rampFeed, known: candidate.known, layer: numbered });
+        candidate.plan = await cutFrom({ backend, tool, grown, stock: setup.stock, solid, cells, axis: candidate.axis, stepdown, stepover, spacing, rampLength: Number(params.rampLength) || 0, rampFeed, direction: passDirection(params), spindleDirection: params.spindleDirection, known: candidate.known, layer: numbered });
         candidate.known = candidate.plan.allowed;
       }
       open.sort((a, b) => b.plan.volume - a.plan.volume);

@@ -17,7 +17,7 @@ const FACES = 60000;
 // The cell side that keeps a part to about this many cells along its largest
 // side, from the steps a ruler has.
 export function displayCell(extent) {
-  const wanted = Math.max(extent, 10) / 56;
+  const wanted = Math.max(extent, 10) / 96;
   const steps = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10];
   return steps.find((step) => step >= wanted) || 10;
 }
@@ -125,6 +125,7 @@ export class StockCells {
     this.rows = rows;
     this.saved = new Map([[0, this.cells.slice()]]);
     this.at = 0;
+    this.part = 0;
   }
 
   // Empties the cells whose centres lie inside the cutting end at a pose.
@@ -155,7 +156,7 @@ export class StockCells {
       const qz = origin[2] + (k + 0.5) * h - z;
       for (let j = low[1]; j <= high[1]; j += 1) {
         const qy = origin[1] + (j + 0.5) * h - y;
-        let cell = (k * ny + j) * nx;
+        let cell = (k * ny + j) * nx + low[0];
         for (let i = low[0]; i <= high[0]; i += 1, cell += 1) {
           if (!cells[cell]) continue;
           const qx = origin[0] + (i + 0.5) * h - x;
@@ -197,8 +198,9 @@ export class StockCells {
   }
 
   // Cuts the moves from point `from` up to point `to` into the cells: every
-  // move but a rapid, swept between its points.
-  sweep(from, to) {
+  // move but a rapid, swept between its points. Of the last move only the
+  // share `part` is cut.
+  sweep(from, to, part = 1) {
     const rows = this.rows;
     if (!rows) return;
     const step = 0.45 * this.h;
@@ -207,9 +209,10 @@ export class StockCells {
       const a = (k - 1) * 10;
       const b = k * 10;
       const length = Math.hypot(rows[b] - rows[a], rows[b + 1] - rows[a + 1], rows[b + 2] - rows[a + 2]);
-      const count = Math.max(1, Math.ceil(length / step));
+      const share = k === to ? part : 1;
+      const count = Math.max(1, Math.ceil((length * share) / step));
       for (let s = 1; s <= count; s += 1) {
-        const t = s / count;
+        const t = (share * s) / count;
         const i = rows[a + 3] + (rows[b + 3] - rows[a + 3]) * t;
         const j = rows[a + 4] + (rows[b + 4] - rows[a + 4]) * t;
         const l = rows[a + 5] + (rows[b + 5] - rows[a + 5]) * t;
@@ -220,10 +223,13 @@ export class StockCells {
     this.dirty = true;
   }
 
-  // Brings the cells to where the toolpath stands at point `index`.
-  seek(index) {
-    index = Math.max(0, Math.min(index, this.rows ? this.rows.length / 10 - 1 : 0));
-    if (index < this.at) {
+  // Brings the cells to where the toolpath stands at point `index`, and the
+  // share `part` of the move after it, which the tool is on.
+  seek(index, part = 0) {
+    const end = this.rows ? this.rows.length / 10 - 1 : 0;
+    index = Math.max(0, Math.min(index, end));
+    // Behind what has been cut, of the move the tool is on too.
+    if (index < this.at || (index === this.at && part < this.part)) {
       let back = 0;
       for (const at of this.saved.keys()) if (at <= index && at > back) back = at;
       this.cells.set(this.saved.get(back));
@@ -241,6 +247,8 @@ export class StockCells {
       this.sweep(start, index);
       this.at = index;
     }
+    if (part > 0 && index < end) this.sweep(index, index + 1, part);
+    this.part = part;
   }
 
   // The faces between material and air, into arrays a mesh can draw: four
@@ -297,11 +305,11 @@ export class StockCells {
             }
             const index = quads * 6;
             indices[index] = base;
-            indices[index + 1] = base + 1;
-            indices[index + 2] = base + 2;
+            indices[index + 1] = base + 2;
+            indices[index + 2] = base + 1;
             indices[index + 3] = base;
-            indices[index + 4] = base + 2;
-            indices[index + 5] = base + 3;
+            indices[index + 4] = base + 3;
+            indices[index + 5] = base + 2;
             quads += 1;
           }
         }
@@ -309,8 +317,11 @@ export class StockCells {
     }
     this.quads = quads;
     this.count = quads * 6;
-    // Not enough room for all of it: make more for the next time.
-    if (quads >= limit) this.room(limit * 2);
+    // Not enough room for all of it: make more, and go again.
+    if (quads >= limit) {
+      this.room(limit * 2);
+      this.faces();
+    }
   }
 
   // Room for quads faces.

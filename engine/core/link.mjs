@@ -208,8 +208,22 @@ const freeProbe = (link, name) => link.probes.some((probe) => probe.name === nam
 const probePoses = (link, name) => link.probes.find((probe) => probe.name === name)?.poses || [];
 
 // Whether the ends of a link are near enough to be linked rather than
-// retracted from, where the operation asks for links.
-const closeEnough = (link) => Boolean(link.from && link.to && link.options.mode !== "retract" && Math.hypot(link.to.x - link.from.x, link.to.y - link.from.y, link.to.z - link.from.z) <= link.options.linkDistance);
+// retracted from, where the operation asks for links. When the tool is
+// tilted at either end (5-axis work: the tool along a leaning surface), the
+// low way is preferred however far apart the passes are, and whether or not
+// the tool turns between them: backing out along the tool axis and moving
+// straight across from there avoids swinging the whole machine up to clear
+// the top of the stock between every pass. The low way is still only taken
+// where it was found clear of the model and of the stock standing; where it
+// is not, the way up to the clearance plane is taken instead.
+const sameAxis = (a, b) => Boolean(a && b) && Math.abs(a.i - b.i) < 1e-6 && Math.abs(a.j - b.j) < 1e-6 && Math.abs(a.k - b.k) < 1e-6;
+const closeEnough = (link) => Boolean(link.from && link.to && (
+  (link.options.mode !== "retract" && (
+    Math.hypot(link.to.x - link.from.x, link.to.y - link.from.y, link.to.z - link.from.z) <= link.options.linkDistance ||
+    !upright(link.from) || !upright(link.to)
+  )) ||
+  (!upright(link.from) && sameAxis(link.from, link.to))
+));
 
 // Notes a way found for a link, and makes it the link's way if it has none
 // yet: that is the model's verdict alone. The stock, as it stands when the

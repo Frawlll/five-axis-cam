@@ -48,6 +48,11 @@ export function defaultMachine() {
     maxFeed: 10000,
     rapidFeed: 20000,
     spindleMax: 12000,
+    // The spindle nose above the collet: how far its face stands above the
+    // top of the collet, and how wide it is. Left blank, the nose is not
+    // drawn nor checked.
+    spindleGap: 0,
+    spindleDiameter: "",
     rtcp: true,
     // How far a rotary that turns without end may wind up, in degrees, before
     // the program brings it back near zero at a retract (emit.mjs): for
@@ -143,6 +148,8 @@ export function machineIssues(input) {
   if (!(Number(machine.maxFeed) > 0)) issues.push("The machine needs a maximum cutting feed.");
   if (!(Number(machine.rapidFeed) > 0)) issues.push("The machine needs a rapid feed.");
   if (!(Number(machine.spindleMax) > 0)) issues.push("The machine needs a maximum spindle speed.");
+  if (machine.spindleGap !== undefined && machine.spindleGap !== null && machine.spindleGap !== "" && !(Number(machine.spindleGap) >= 0)) issues.push("The distance from the collet to the spindle must be zero or a positive number of millimetres.");
+  if (machine.spindleDiameter !== undefined && machine.spindleDiameter !== null && machine.spindleDiameter !== "" && !(Number(machine.spindleDiameter) >= 0)) issues.push("The spindle nose diameter must be a positive number of millimetres, or left blank.");
   return issues;
 }
 
@@ -182,6 +189,8 @@ export function normalizeMachine(input, setup = null) {
   machine.maxFeed = Number(machine.maxFeed);
   machine.rapidFeed = Number(machine.rapidFeed);
   machine.spindleMax = Number(machine.spindleMax);
+  machine.spindleGap = Math.max(0, Number(machine.spindleGap) || 0);
+  machine.spindleDiameter = Number(machine.spindleDiameter) > 0 ? Number(machine.spindleDiameter) : 0;
   for (const axis of ["X", "Y", "Z"]) machine.linear[axis] = { ...machine.linear[axis], min: Number(machine.linear[axis].min), max: Number(machine.linear[axis].max), maxFeed: Number(machine.linear[axis].maxFeed) };
   machine.rtcp = machine.rtcp !== false;
   // Left unsaid, the usual turn and a half (a blank field is not a zero, which says never).

@@ -260,9 +260,10 @@ test("the stock as it stands when a link is written picks which of its ways to m
   const link = await plannedAll(lip, shape, from, to, retracting);
   assert.equal(link.route.way, "low", link.route.way);
   assert.ok(link.ways.plane.length >= 2, `ways up found: ${link.ways.plane.length}`);
-  // Nothing in the way, and told to retract: the nearest way up, as before.
+  // Nothing in the way, and tilted at the same tool axis: back out along the
+  // tool axis and go straight across rather than rising above the stock.
   const open = await chooseWay(link, clearOf(() => false), null);
-  assert.equal(open.way, "plane");
+  assert.equal(open.way, "low");
   assert.equal(open.out, 5);
   assert.equal(open.throughStock, false);
   // Stock left over the end of the first pass, up to 20 mm along from it:
@@ -270,9 +271,8 @@ test("the stock as it stands when a link is written picks which of its ways to m
   // the way from twenty out is.
   const roof = (p) => p.x < 20 && p.z > 10.5;
   const backed = await chooseWay(link, clearOf(roof), null);
-  assert.equal(backed.way, "plane");
+  assert.equal(backed.way, "low");
   assert.equal(backed.out, 20, `backed out ${backed.out}`);
-  assert.equal(backed.in, null, "the next pass is still entered from straight above");
   assert.equal(backed.throughStock, false);
   // With stock over every way, the rise to the plane is made through it, at
   // the plunge feed; a move between the passes down low never is.

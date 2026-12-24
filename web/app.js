@@ -205,9 +205,15 @@ export const app = {
   // current ones, and saves. render false leaves the form being typed in alone.
   async changed({ invalidateFrom = -1, render = true } = {}) {
     const { project } = this.state;
+    // Whether a toolpath that was current went out of date: only then has
+    // the 3D view anything to change.
+    this.staleDropped = false;
     if (invalidateFrom >= 0) {
       for (let at = invalidateFrom; at < project.operations.length; at += 1) {
-        if (project.operations[at].state === "ready") project.operations[at].state = "stale";
+        if (project.operations[at].state === "ready") {
+          project.operations[at].state = "stale";
+          this.staleDropped = true;
+        }
       }
     }
     await this.saveProject();
@@ -216,23 +222,27 @@ export const app = {
 
   // Runs one server job with the progress bar, then reloads the project.
   async runJob(start, after) {
+    const seq = (this._jobSeq = (this._jobSeq || 0) + 1);
     this.showProgress("Starting", 0.03);
     try {
       const job = await start();
-      await waitForJob(job.id, (update) => {
+      const finished = await waitForJob(job.id, (update) => {
+        if (seq !== this._jobSeq) return;
         this.showProgress(update.label || "Working", 0.05 + 0.95 * update.progress);
       });
+      if (finished.state === "cancelled" || seq !== this._jobSeq) return;
       if (after) await after();
       await this.refreshProject();
       await this.refreshScene();
       this.render();
       this.toast("Done");
     } catch (error) {
+      if (seq !== this._jobSeq) return;
       await this.refreshProject().catch(() => {});
       this.render();
       this.toast(error.message, true);
     } finally {
-      this.hideProgress();
+      if (seq === this._jobSeq) this.hideProgress();
     }
   },
 
@@ -240,10 +250,11 @@ export const app = {
   async refreshScene() {
     const { state } = this;
     const viewer = this.viewer;
-    viewer.clearToolpaths();
-    state.paths.clear();
+    this.simKey = null;
     const project = state.project;
     if (!project || !project.model) {
+      viewer.retainToolpaths(new Map());
+      state.paths.clear();
       if (viewer.modelObject) viewer.setModel(new Float32Array(27));
       viewer.setOrigin([0, 0, 0]);
       viewer.setStock(null);
@@ -263,7 +274,9 @@ export const app = {
     // has no pivot to place.
     viewer.machine = machine ? { ...machine, chain, ...(machine.pivot ? { pivot: pivotIn(machine, state.setup) } : {}) } : { chain: [] };
     viewer.jawTips = -(Number(state.setup.aboveJaws) || 0);
-    viewer.drawTable();
+    viewer.loadMachineModel(machine ? machine.id : null);
+    // The spindle nose above the collet, from the machine's settings.
+    viewer.setSpindle(machine ? { gap: Number(machine.spindleGap) || 0, diameter: Number(machine.spindleDiameter) || 0 } : null);
     if (model) {
       const count = new DataView(model).getUint32(0, true);
       const positions = new Float32Array(model, 4, count * 9);
@@ -274,6 +287,7 @@ export const app = {
     }
     viewer.setOrigin(setup.origin || [0, 0, 0]);
     viewer.setStock(setup.stock || null);
+    viewer.syncTable();
     await Promise.all(project.operations.map(async (operation, index) => {
       if (operation.state !== "ready") return;
       const stamp = `${operation.generatedAt}`;
@@ -282,16 +296,47 @@ export const app = {
       const rows = new Float32Array(await api.path(project.id, index));
       state.paths.set(index, { stamp, rows });
     }));
+    // What went out of date since it was fetched is not drawn.
+    for (const index of [...state.paths.keys()]) {
+      if (!project.operations[index] || project.operations[index].state !== "ready") state.paths.delete(index);
+    }
+    // The selected one is drawn as it is played (setupSimulation); the rest
+    // stay as they are drawn unless they or their points changed.
+    const wanted = new Map();
+    for (const [index, { rows }] of state.paths) {
+      if (index !== state.selected) wanted.set(pathKey(project.operations[index]), rows);
+    }
+    viewer.retainToolpaths(wanted, 0x5b6676);
     // The toolpaths turned off in the view, from the last visit, before any is added.
     viewer.setHiddenToolpaths(state.sim.hidden[project.id] || []);
-    for (const [index, { rows }] of state.paths) {
-      // The selected one is drawn as it is played (setupSimulation).
-      if (index !== state.selected) viewer.addToolpath(rows, 0x5b6676, pathKey(project.operations[index]));
-    }
     viewer.setMode(state.viewMode);
     await this.setupSimulation();
     this.renderStage();
     this.renderPathList();
+    this.updateHoleHighlights();
+  },
+
+  updateHoleHighlights() {
+    const { state, viewer } = this;
+    const operation = state.project?.operations?.[state.selected];
+    if (!operation || !["drilling", "boring", "threading"].includes(operation.strategy)) {
+      viewer.setHoleHighlights([]);
+      return;
+    }
+    const holes = Array.isArray(operation.holes)
+      ? operation.holes
+      : String(operation.holes ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
+        const parts = line.split(/[\s,]+/).map(Number);
+        if (parts.length < 2 || !parts.every(Number.isFinite)) return null;
+        if (parts.length === 2) return { x: parts[0], y: parts[1] };
+        if (parts.length === 3) return { x: parts[0], y: parts[1], depth: parts[2] };
+        return { x: parts[0], y: parts[1], top: parts[2], bottom: parts[3] };
+      }).filter(Boolean);
+    const tool = state.tools.find((t) => t.id === operation.toolId);
+    const diameter = Number(operation.diameter) || Number(tool?.diameter) || 6;
+    const top = state.setup?.model?.max?.[2] ?? 0;
+    const depth = Number(operation.depth) || 5;
+    viewer.setHoleHighlights(holes, { diameter, top, depth });
   },
 
   // Whether an operation's toolpath is drawn. Those turned off are kept with
@@ -350,17 +395,25 @@ export const app = {
     }
     const operation = state.project.operations[state.selected];
     const tool = state.tools.find((t) => t.id === operation.toolId) || null;
+    // The stock cells are built from the stock the operation before left
+    // and the finished part: both as they were, the simulation stays as it is.
+    const project = state.project;
+    const stamp = (at) => (at >= 0 && project.operations[at] ? project.operations[at].generatedAt : null);
+    const lastReady = project.operations.reduce((last, item, at) => (item.state === "ready" ? at : last), -1);
+    const key = `${state.selected}|${stamp(lastReady)}|${stamp(state.selected - 1)}|${JSON.stringify(tool)}`;
+    if (key === this.simKey && viewer.sim) return;
+    this.simKey = key;
     const letters = operation.letters || [];
     viewer.trackToolpath(selected.rows, 0xff7a1a, pathKey(operation));
     viewer.setSimulation(selected.rows, { machine: viewer.machine, letters, tool });
     viewer.seek(state.cursor.get(state.selected) ?? 0);
     viewer.setStockCells(null);
+    // The controls come up now; the stock follows when it has loaded.
+    this.renderStage();
     const stock = state.setup && state.setup.stock;
     const shape = tool ? viewer.toolShapes[tool.id] : null;
     if (!stock || !shape) return;
-    const project = state.project;
-    const ready = project.operations.map((item, at) => (item.state === "ready" ? at : -1)).filter((at) => at >= 0);
-    const last = ready.length ? ready[ready.length - 1] : -1;
+    const last = lastReady;
     const cell = displayCell(Math.max(stock.max[0] - stock.min[0], stock.max[1] - stock.min[1], stock.max[2] - stock.min[2]));
     const model = new StockCells(stock, shape, cell);
     const [before, after] = await Promise.all([
@@ -433,6 +486,7 @@ export const app = {
     viewer.setRapidsVisible(prefs.rapids);
     viewer.setStockCellsVisible(prefs.stock);
     const play = button(sim.playing ? "Pause" : "Play", () => this.togglePlay(), { class: `${sim.playing ? "primary " : ""}small`, id: "play-button", title: "Space plays and pauses too" });
+    tools.appendChild(h("span", { class: "sim-active", title: "Operation currently shown in the simulation" }, `${state.selected + 1}. ${operation.name}`));
     tools.appendChild(play);
     tools.appendChild(button("Start", () => {
       viewer.pause();
@@ -478,7 +532,9 @@ export const app = {
       const now = performance.now();
       if (viewer.stockCells && (!sim.playing || now - lastStock > 150)) {
         lastStock = now;
-        viewer.stockCells.seek(index);
+        // Cut as far along the move as the tool is drawn.
+        const span = index < sim.count - 1 ? sim.times[index + 1] - sim.times[index] : 0;
+        viewer.stockCells.seek(index, span > 0 ? Math.max(0, Math.min(1, (minutes - sim.times[index]) / span)) : 0);
         viewer.updateStockCells();
       }
     };
@@ -541,7 +597,11 @@ export const app = {
   render() {
     const { state } = this;
     const side = clear($("side"));
-    const panel = clear($("panel"));
+    // The settings keep their place: the panel is filled again, not jumped
+    // back to its top.
+    const panel = $("panel");
+    const scrollTop = panel.scrollTop;
+    clear(panel);
     side.appendChild(h("div", { class: "nav-head" }, "Projects"));
     side.appendChild(button("+ New project", () => this.newProject(), { class: "nav-item" }));
     side.appendChild(button("Load project", () => this.pickProjectFile(), { class: "nav-item", title: "Open a project saved as a file (.facam), from this computer or another." }));
@@ -573,10 +633,8 @@ export const app = {
     const renders = { model: renderModel, workpiece: renderModel, machine: renderMachines, tools: renderTools, operations: renderOperations, program: renderProgram };
     renders[state.tab](panel);
     // A new tab starts at its top, not wherever the last one was scrolled to.
-    if (this.lastTab !== state.tab) {
-      panel.scrollTop = 0;
-      this.lastTab = state.tab;
-    }
+    panel.scrollTop = this.lastTab !== state.tab ? 0 : scrollTop;
+    this.lastTab = state.tab;
     this.renderStage();
   },
 
@@ -589,7 +647,7 @@ export const app = {
       "Machine: a one-time description of the mill: rotary axes, their limits and rates, the pivot, travels and feeds. The default is a BC trunnion with placeholder limits; the pivot is set 51.35 mm below the jaw tips.",
       "Model: load an STL or OBJ, stand it up and scale it to millimetres.",
       "Workpiece: where the work zero is, the stock size and the chuck or fixture to stay clear of.",
-      "Operations: roughing, finishing (3-axis or simultaneous 5-axis), waterline, spiral, rotary, indexed, flank, drilling. Each shows its settings, and Generate computes it on this computer.",
+      "Operations: roughing (rows, adaptive or spiral), finishing (3-axis or simultaneous 5-axis), waterline, spiral, constant scallop, pencil, rotary, indexed, flank, drilling, helical boring, thread milling. Each shows its settings, and Generate computes it on this computer.",
       "Program: posts every operation into one G-code program with tool changes.",
     ]) panel.appendChild(h("p", {}, line));
     if (!this.state.projects.length) panel.appendChild(button("Start a project", () => this.newProject(), { class: "primary" }));

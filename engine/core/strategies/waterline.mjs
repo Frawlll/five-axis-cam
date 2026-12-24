@@ -83,13 +83,14 @@ export async function waterline({ backend, tool, setup, params, onProgress = () 
         const probe = sampleField(field, points[k][0] + right[0] * 2 * field.dx, points[k][1] + right[1] * 2 * field.dx);
         return Number.isFinite(probe.z) && probe.z > level ? [-right[0], -right[1]] : right;
       };
-      if (loop.closed && needsNormal) {
-        // Climb milling keeps the material on the left of the feed.
-        const first = outward(0);
-        const second = outward(1);
-        // cross(tangent, outward) > 0 means the material is on the right.
-        const onRight = first[0] * (points[1][1] - points[0][1]) - first[1] * (points[1][0] - points[0][0]) > 0;
-        if ((climb && !onRight) || (!climb && onRight)) points.reverse();
+      if (loop.closed) {
+        // Which side of the way is open. Climb milling keeps the uncut
+        // material on the tool's right with a clockwise spindle, on its left
+        // with a counter-clockwise one: so the open side is the other one.
+        const open = outward(0);
+        const onRight = open[0] * (points[1][1] - points[0][1]) - open[1] * (points[1][0] - points[0][0]) > 0;
+        const openRight = climb === (params.spindleDirection === "ccw");
+        if (onRight !== openRight) points.reverse();
       }
       let run = [];
       const flush = () => {

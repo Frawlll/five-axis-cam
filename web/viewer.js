@@ -12,6 +12,7 @@
 // stock, as cells (stock.js), is shown being cut away.
 
 /* global THREE */
+import { detectHole } from "./pick.js";
 
 const Z = new THREE.Vector3(0, 0, 1);
 // The work axes: letter, colour, direction.
@@ -140,7 +141,14 @@ export class Viewer {
     fill.position.set(-1, -1, 0.5);
     this.scene.add(fill);
 
-    // Everything fixed to the machine: the table, the ground.
+    // The floor grid, fixed to the machine.
+    this.floor = new THREE.Group();
+    this.scene.add(this.floor);
+    // The machine's own CAD model, when it has one (loadMachineModel).
+    this.cad = null;
+    this.cadId = null;
+    // Everything the X/Y table carries: the trunnion, the chuck, the part.
+    // In the machine view it slides under a spindle that only rises and falls.
     this.machineGroup = new THREE.Group();
     this.scene.add(this.machineGroup);
     // The table turns about the pivot with the first table rotary.
@@ -171,6 +179,29 @@ export class Viewer {
       this.tween = null;
     });
 
+    this.holeGroup = null;
+    this.pickCallback = null;
+    this.raycaster = new THREE.Raycaster();
+    let downAt = null;
+    const canvas = this.renderer.domElement;
+    canvas.addEventListener("pointerdown", (event) => {
+      if (event.button === 0 && this.pickCallback) downAt = [event.clientX, event.clientY];
+    });
+    canvas.addEventListener("pointerup", (event) => {
+      if (!downAt || !this.pickCallback || event.button !== 0) return;
+      const moved = Math.hypot(event.clientX - downAt[0], event.clientY - downAt[1]);
+      downAt = null;
+      if (moved > 4 || !this.modelObject) return;
+      const rect = canvas.getBoundingClientRect();
+      const ndc = new THREE.Vector2(((event.clientX - rect.left) / rect.width) * 2 - 1, -((event.clientY - rect.top) / rect.height) * 2 + 1);
+      this.raycaster.setFromCamera(ndc, this.camera);
+      const hits = this.raycaster.intersectObject(this.modelObject, false);
+      if (!hits.length) return this.pickCallback(null);
+      const pos = this.modelObject.geometry.attributes.position.array;
+      const hole = detectHole(pos, hits[0].faceIndex, this.originShift);
+      this.pickCallback(hole);
+    });
+
     this.toolpaths = [];
     this.modelObject = null;
     this.stockObject = null;
@@ -192,8 +223,12 @@ export class Viewer {
     this.followTool = false;
     this.showRapids = false;
     this.stockCells = null;
+    this.cutter = null;
+    this.cuttingNow = false;
+    this.fxClock = null;
+    this.chips = this.buildChips();
     // A tool is drawn at least this wide, in millimetres: a thin one is hard to see.
-    this.toolWidth = 2;    this.resize();
+    this.resize();
     // The panel next door changes height with its content; keep the view sized to its box.
     if (window.ResizeObserver) new ResizeObserver(() => this.resize()).observe(container);
     window.addEventListener("resize", () => this.resize());
@@ -201,6 +236,7 @@ export class Viewer {
       requestAnimationFrame(loop);
       this.stepView();
       this.stepSimulation(now);
+      this.stepEffects(now);
       if (this.followTool && this.tool && this.tool.visible) this.controls.target.lerp(this.tool.position, 0.12);
       controls.update();
       this.updateAxes();
@@ -351,8 +387,27 @@ export class Viewer {
 
   setMachine(machine) {
     this.machine = machine;
+    this.tableKey = null;
     this.drawTable();
     this.applyTable();
+  }
+
+  // The spindle above the collet of every tool drawn ({ gap, diameter } in
+  // millimetres, from the machine's settings). Without a diameter it is
+  // drawn to suit the holder.
+  setSpindle(spindle) {
+    this.spindle = { gap: (spindle && spindle.gap) || 0, diameter: (spindle && spindle.diameter) || 0 };
+    this.toolKey = null;
+  }
+
+  // The table drawn again only when what it shows has changed: the machine,
+  // its rotaries, the pivot, the jaw tips or the stock.
+  syncTable() {
+    const machine = this.machine;
+    const key = JSON.stringify([machine && machine.id, machine && machine.chain, machine && machine.pivot, this.jawTips, this.stockInfo]);
+    if (key === this.tableKey) return;
+    this.tableKey = key;
+    this.drawTable();
   }
 
   // The rotary table as a disc on a cradle about the pivot, over a base and
@@ -368,6 +423,8 @@ export class Viewer {
       this.machineGroup.remove(this.ground);
       this.ground.traverse(dispose);
     }
+    this.floor.traverse(dispose);
+    this.floor.clear();
     this.table.clear();
     this.chuck.clear();
     this.ground = new THREE.Group();
@@ -377,7 +434,11 @@ export class Viewer {
     this.table.position.set(pivot[0], pivot[1], pivot[2]);
     const metal = () => new THREE.MeshStandardMaterial({ color: 0x6b7280, metalness: 0.6, roughness: 0.4 });
     const dark = () => new THREE.MeshStandardMaterial({ color: 0x374151, roughness: 0.8 });
-    if (machine && machine.chain && machine.chain.length) {
+    // The machine's own model, when there is one, stands in for the disc,
+    // the jaws, the cradle and the base.
+    const cad = this.cad;
+    if (cad) this.closeJaws();
+    if (machine && machine.chain && machine.chain.length && !cad) {
       const disc = new THREE.Mesh(new THREE.CylinderGeometry(60, 60, 8, 64), metal());
       disc.rotation.x = Math.PI / 2;
       disc.position.set(0, 0, -4);
@@ -407,13 +468,15 @@ export class Viewer {
         this.ground.add(arm);
       }
     }
-    const base = new THREE.Mesh(new THREE.BoxGeometry(300, 300, 10), dark());
-    base.position.set(pivot[0], pivot[1], pivot[2] - 90);
-    this.ground.add(base);
+    if (!cad) {
+      const base = new THREE.Mesh(new THREE.BoxGeometry(300, 300, 10), dark());
+      base.position.set(pivot[0], pivot[1], pivot[2] - 90);
+      this.ground.add(base);
+    }
     const grid = new THREE.GridHelper(600, 60, 0x4b5563, 0x2b313b);
     grid.rotation.x = Math.PI / 2;
-    grid.position.set(pivot[0], pivot[1], pivot[2] - 84.9);
-    this.ground.add(grid);
+    grid.position.set(pivot[0], pivot[1], pivot[2] + (cad ? cad.floor - 0.5 : -84.9));
+    this.floor.add(grid);
     // The pivot of each table rotary as an arrow through the machine, its
     // letter at the positive end: the one bolted to the machine stands still,
     // each one it carries turns with those before it. A carried one is the
@@ -442,12 +505,18 @@ export class Viewer {
     }
   }
 
+  applyTable(angles = null) {
+    this.poseTable(angles);
+    this.placeCad();
+  }
+
   // The part (in work coordinates) swung to the rotary angles of the pose
   // being shown: the table rotaries turn it about the pivot, the one carrying
   // the part first and the one bolted to the machine last, as in machine.mjs.
-  applyTable(angles = null) {
+  poseTable(angles = null) {
     const machine = this.machine;
     const pivot = machine && machine.pivot ? machine.pivot : [0, 0, 0];
+    this.machineGroup.position.set(0, 0, 0);
     this.work.position.set(0, 0, 0);
     this.work.quaternion.identity();
     this.table.quaternion.identity();
@@ -473,6 +542,113 @@ export class Viewer {
       const axis = new THREE.Vector3(first.axis[0], first.axis[1], first.axis[2]).normalize();
       this.table.quaternion.setFromAxisAngle(axis, -(angles[first.letter] || 0) * (Math.PI / 180));
     }
+  }
+
+  // The machine's model as the pose has it. The table's parts ride with it:
+  // the frame and the trunnion with X and Y, the cradle turning with the
+  // first rotary, the chuck with both. Only X carries the X carriage. The
+  // frame and the gantry stand still and are shown in the machine view only,
+  // where the spindle stays over the pivot; in the STEP it stood `offset`
+  // from it, with the table where the frame was drawn.
+  placeCad() {
+    const cad = this.cad;
+    if (!cad) return;
+    const pivot = this.machine && this.machine.pivot ? this.machine.pivot : [0, 0, 0];
+    const machineView = this.mode === "machine";
+    for (const group of [cad.groups.y, cad.groups.b, cad.groups.c]) group.position.set(pivot[0], pivot[1], pivot[2]);
+    cad.groups.b.quaternion.copy(this.table.quaternion);
+    cad.groups.c.quaternion.copy(this.chuck.quaternion);
+    const slide = this.machineGroup.position;
+    cad.groups.bed.position.set(pivot[0] - cad.offset[0], pivot[1] - cad.offset[1], pivot[2]);
+    cad.groups.x.position.set(pivot[0] + slide.x, pivot[1] - cad.offset[1], pivot[2]);
+    cad.groups.bed.visible = machineView;
+    cad.groups.x.visible = machineView;
+    this.floor.visible = !machineView;
+  }
+
+  // The jaws closed on the stock: each moved along its line to the axis
+  // until it meets the stock's side.
+  closeJaws() {
+    const stock = this.stockInfo;
+    let radius = null;
+    if (stock) radius = stock.shape === "cylinder" ? stock.diameter / 2 : Math.min(stock.max[0] - stock.min[0], stock.max[1] - stock.min[1]) / 2;
+    for (const { mesh, direction, inner } of this.cad.jaws) {
+      const move = radius === null ? 0 : radius - inner;
+      mesh.position.set(direction[0] * move, direction[1] * move, 0);
+    }
+  }
+
+  // The machine's CAD model (tools/import-machine.mjs), if the server has one
+  // for this machine, in place of the drawn table.
+  async loadMachineModel(id) {
+    if (id === this.cadId) return;
+    this.cadId = id;
+    let cad = null;
+    if (id) {
+      try {
+        const name = `/machine-models/${encodeURIComponent(id)}`;
+        const manifestResponse = await fetch(`${name}.json`);
+        if (manifestResponse.ok) {
+          const manifest = await manifestResponse.json();
+          const buffer = await (await fetch(`${name}.bin`)).arrayBuffer();
+          if (this.cadId !== id) return;
+          cad = Viewer.buildCad(manifest, buffer);
+        }
+      } catch (error) {
+        console.warn("The machine's model could not be loaded.", error);
+      }
+    }
+    if (this.cadId !== id) return;
+    this.setCad(cad);
+  }
+
+  // The groups of the model as meshes, each about its origin: the table's
+  // about the pivot, the spindle's about its nose.
+  static buildCad(manifest, buffer) {
+    const groups = {};
+    for (const name of ["bed", "x", "y", "b", "c", "spindle", "zslide"]) groups[name] = new THREE.Group();
+    const jaws = [];
+    let floor = 0;
+    for (const part of manifest.parts) {
+      const geometry = new THREE.BufferGeometry();
+      const positions = new Float32Array(buffer, part.positionOffset, part.vertices * 3);
+      geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+      geometry.setIndex(new THREE.BufferAttribute(new Uint32Array(buffer, part.indexOffset, part.indices), 1));
+      if (!part.flat) geometry.computeVertexNormals();
+      const material = new THREE.MeshStandardMaterial({ color: new THREE.Color(...part.colour), metalness: 0.35, roughness: 0.55, flatShading: Boolean(part.flat) });
+      const mesh = new THREE.Mesh(geometry, material);
+      groups[part.group].add(mesh);
+      if (part.jaw) jaws.push({ mesh, ...part.jaw });
+      if (part.group === "y") for (let k = 2; k < positions.length; k += 3) floor = Math.min(floor, positions[k]);
+    }
+    return {
+      groups,
+      jaws,
+      floor,
+      offset: [manifest.spindle[0] - manifest.pivot[0], manifest.spindle[1] - manifest.pivot[1]],
+    };
+  }
+
+  setCad(cad) {
+    if (this.cad) {
+      for (const group of Object.values(this.cad.groups)) {
+        if (group.parent) group.parent.remove(group);
+        group.traverse((object) => {
+          if (object.geometry) object.geometry.dispose();
+          if (object.material) object.material.dispose();
+        });
+      }
+    }
+    this.cad = cad;
+    if (cad) {
+      this.scene.add(cad.groups.bed, cad.groups.x);
+      this.machineGroup.add(cad.groups.y, cad.groups.b, cad.groups.c);
+    }
+    this.tableKey = null;
+    this.toolKey = null;
+    this.syncTable();
+    this.applyTable(this.lastAngles || null);
+    if (this.tool && this.lastPoint) this.showTool(this.lastPoint, this.lastAngles);
   }
 
   setMode(mode) {
@@ -517,8 +693,54 @@ export class Viewer {
     if (this.modelObject) this.modelObject.position.set(-this.originShift[0], -this.originShift[1], -this.originShift[2]);
   }
 
+  setPickMode(active, callback = null) {
+    this.pickCallback = active ? callback : null;
+    this.renderer.domElement.style.cursor = active ? "crosshair" : "";
+  }
+
+  setHoleHighlights(holes = [], { diameter = 6, top = 0, depth = 5 } = {}) {
+    if (this.holeGroup) {
+      this.work.remove(this.holeGroup);
+      this.holeGroup.traverse((child) => {
+        if (child.geometry) child.geometry.dispose();
+        if (child.material) child.material.dispose();
+      });
+      this.holeGroup = null;
+    }
+    if (!holes || !holes.length) return;
+    const group = new THREE.Group();
+    const radius = Math.max(0.25, Number(diameter) / 2 || 3);
+    const fillMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.28, depthWrite: false, side: THREE.DoubleSide });
+    const ringMat = new THREE.LineBasicMaterial({ color: 0x38bdf8 });
+    for (const hole of holes) {
+      const x = Number(hole.x), y = Number(hole.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      const zTop = Number.isFinite(Number(hole.top)) ? Number(hole.top) : top;
+      const zBot = Number.isFinite(Number(hole.bottom)) ? Number(hole.bottom) : zTop - (Number.isFinite(Number(hole.depth)) ? Number(hole.depth) : depth);
+      const h = Math.max(0.5, zTop - zBot);
+      const cyl = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, h, 32, 1, true), fillMat);
+      cyl.rotation.x = Math.PI / 2;
+      cyl.position.set(x, y, (zTop + zBot) / 2);
+      group.add(cyl);
+      for (const z of [zTop, zBot]) {
+        const pts = [];
+        for (let k = 0; k <= 32; k += 1) {
+          const a = (k / 32) * Math.PI * 2;
+          pts.push(new THREE.Vector3(x + radius * Math.cos(a), y + radius * Math.sin(a), z));
+        }
+        group.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), ringMat));
+      }
+    }
+    this.holeGroup = group;
+    this.work.add(group);
+  }
+
   // A translucent box or cylinder for the stock, in work coordinates.
   setStock(stock) {
+    // The same stock as is drawn: nothing to do.
+    const key = JSON.stringify(stock);
+    if (key === this.stockKey) return;
+    this.stockKey = key;
     if (this.stockObject) {
       this.work.remove(this.stockObject);
       this.stockObject.geometry.dispose();
@@ -542,7 +764,7 @@ export class Viewer {
     this.stockExtent = Math.max(size[0], size[1], size[2]);
     this.scaleAxes();
     this.work.add(object);
-    this.drawTable();
+    this.syncTable();
   }
 
   // shapes: by tool id, the spheres and frustums the engine checks against
@@ -550,6 +772,8 @@ export class Viewer {
   setToolShapes(shapes) {
     this.toolShapes = shapes || {};
     this.toolCache.clear();
+    this.toolKey = null;
+    if (this.tool && this.lastPoint) this.showTool(this.lastPoint, this.lastAngles);
   }
 
   // A line of segments, each coloured at both ends.
@@ -571,6 +795,7 @@ export class Viewer {
     const split = Viewer.split(rows, new THREE.Color(color), new THREE.Color(0xf5d90a), new THREE.Color(0xff2d2d), null);
     const object = this.lines(split.lines, split.colors);
     object.userData.key = key;
+    object.userData.rows = rows;
     object.userData.shown = shown;
     object.visible = shown;
     this.work.add(object);
@@ -579,12 +804,34 @@ export class Viewer {
       const races = this.lines(split.fast, split.fastColors);
       races.userData.rapid = true;
       races.userData.key = key;
+      races.userData.rows = rows;
       races.userData.shown = shown;
       races.visible = shown && this.showRapids;
       this.work.add(races);
       this.toolpaths.push(races);
     }
     return object;
+  }
+
+  // The toolpaths that should be drawn, by key with the points each is
+  // drawn from. One already drawn from the same points stays exactly as it
+  // is, so the view does not blink; the rest go, and the missing ones are
+  // added.
+  retainToolpaths(wanted, color = 0xff7a1a) {
+    const keep = new Set();
+    for (const object of this.toolpaths) {
+      if (object.userData.rows && object.userData.rows === wanted.get(object.userData.key)) keep.add(object);
+      else {
+        this.work.remove(object);
+        if (object.geometry) object.geometry.dispose();
+        if (object.material) object.material.dispose();
+      }
+    }
+    this.toolpaths = this.toolpaths.filter((object) => keep.has(object));
+    const drawn = new Set(this.toolpaths.map((object) => object.userData.key));
+    for (const [key, rows] of wanted) {
+      if (!drawn.has(key)) this.addToolpath(rows, color, key);
+    }
   }
 
   // The toolpath being played, in place of its plain line: what is still to
@@ -820,6 +1067,7 @@ export class Viewer {
     sim.letters.forEach((letter, column) => {
       angles[letter] = rows[at + 6 + column] + (rows[to + 6 + column] - rows[at + 6 + column]) * t;
     });
+    this.cuttingNow = next !== index && rows[to + 9] === 0;
     this.showTool(pose, angles, sim.tool);
     if (sim.onTick) sim.onTick(index, sim.time);
   }
@@ -857,7 +1105,7 @@ export class Viewer {
 
   // The outline of a tool as (radius, height) samples between two heights,
   // from the spheres and frustums it is made of. A ring of spheres is a torus.
-  static outline(shape, top, bottom = 0, floor = 0) {
+  static outline(shape, top, bottom = 0) {
     const end = Math.min(top, shape.info[0]);
     const start = Math.max(0, bottom);
     const steps = Math.max(4, Math.ceil((end - start) / 0.25));
@@ -873,10 +1121,12 @@ export class Viewer {
         } else if (h >= p.h0 - 1e-9 && h <= p.h1 + 1e-9) {
           r = p.h1 > p.h0 ? p.r0 + ((p.r1 - p.r0) * (h - p.h0)) / (p.h1 - p.h0) : Math.max(p.r0, p.r1);
         }
-        radius = Math.max(radius, r);
+        radius = Number.isFinite(r) ? Math.max(radius, r) : radius;
       }
-      points.push(new THREE.Vector2(Math.max(radius, floor, 0.02), h));
+      points.push(new THREE.Vector2(Math.max(radius, 0.02), h));
     }
+    if (points.length && points[0].x > 0.02) points.unshift(new THREE.Vector2(0.02, start));
+    if (points.length && points[points.length - 1].x > 0.02) points.push(new THREE.Vector2(0.02, end));
     return points;
   }
 
@@ -888,16 +1138,86 @@ export class Viewer {
     return new THREE.Mesh(geometry, material);
   }
 
+  // The cutting end of a tool with helical flutes carved into its true
+  // profile, bright ground cutting lands and darker flute gullets.
+  static fluted(points, tool) {
+    const type = tool ? tool.type : "flat";
+    const fluteCount = Math.max(2, Math.min(6, Math.round(Number(tool && tool.flutes) || (type === "flat" ? 4 : 2))));
+    const helix = type === "chamfer" ? 0 : Math.tan((30 * Math.PI) / 180);
+    const depth = type === "chamfer" ? 0.2 : 0.32;
+    const seg = Math.max(48, fluteCount * 16);
+    const rings = points.length;
+    const top = rings ? points[rings - 1].y : 0;
+    let maxR = 0.5;
+    for (const p of points) if (p.x > maxR) maxR = p.x;
+    const runout = Math.min(top * 0.14, maxR * 0.9);
+    const tipFade = type === "ball" || type === "taperball" || type === "drill" ? maxR * 0.25 : 0.05;
+
+    const cols = seg + 1;
+    const positions = new Float32Array(rings * cols * 3);
+    const colors = new Float32Array(rings * cols * 3);
+    for (let row = 0; row < rings; row += 1) {
+      const r = points[row].x;
+      const h = points[row].y;
+      let fade = r <= 0.05 ? 0 : 1;
+      if (fade > 0 && tipFade > 0 && h < tipFade) fade *= Math.max(0, h / tipFade);
+      if (fade > 0 && runout > 0 && h > top - runout) fade *= Math.max(0, (top - h) / runout);
+      const twist = helix ? (h * helix) / Math.max(r, 0.4) : 0;
+      for (let col = 0; col <= seg; col += 1) {
+        const theta = (col / seg) * Math.PI * 2;
+        const raw = (((theta - twist) * fluteCount) / (Math.PI * 2)) % 1;
+        const u = raw < 0 ? raw + 1 : raw;
+        // Narrow cutting land at full radius, then a smooth parabolic gullet.
+        let groove = 0;
+        if (u > 0.2) {
+          const t = (u - 0.2) / 0.8;
+          groove = 4 * t * (1 - t);
+        }
+        const rv = r * (1 - fade * depth * groove);
+        const at = (row * cols + col) * 3;
+        positions[at] = rv * Math.cos(theta);
+        positions[at + 1] = rv * Math.sin(theta);
+        positions[at + 2] = h;
+        // Bright ground carbide on the lands, darker TiAlN gunmetal in the gullets.
+        const g = fade * groove;
+        colors[at] = 0.88 - 0.56 * g;
+        colors[at + 1] = 0.86 - 0.53 * g;
+        colors[at + 2] = 0.80 - 0.44 * g;
+      }
+    }
+    const indices = [];
+    for (let row = 0; row < rings - 1; row += 1) {
+      for (let col = 0; col < seg; col += 1) {
+        const a = row * cols + col;
+        const b = a + 1;
+        const c = (row + 1) * cols + col;
+        const d = c + 1;
+        indices.push(a, b, d, a, d, c);
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    const material = new THREE.MeshStandardMaterial({ vertexColors: true, metalness: 0.45, roughness: 0.3 });
+    return new THREE.Mesh(geometry, material);
+  }
+
   // The tool of one operation, built once per tool and moved to the pose.
   // point: { x y z i j k }; angles: { B, C }; tool: the library record.
-  showTool(point, angles, tool = null) {
+  showTool(point, angles, tool = this.lastTool) {
     this.lastPoint = point;
     this.lastAngles = angles;
+    this.lastTool = tool;
     const key = tool ? tool.id : "none";
     if (!this.tool || this.toolKey !== key) {
       if (this.tool) this.scene.remove(this.tool);
       this.tool = new THREE.Group();
+      this.cutter = new THREE.Group();
+      this.tool.add(this.cutter);
       this.toolKey = key;
+      this.toolSlide = null;
       const shape = tool ? this.toolShapes[tool.id] : null;
       // Not very metallic: without a surrounding scene to reflect, metal
       // renders nearly black.
@@ -906,7 +1226,6 @@ export class Viewer {
       const steel = new THREE.MeshStandardMaterial({ color: 0xffb020, emissive: 0x8a5200, metalness: 0.3, roughness: 0.4 });
       const shank = new THREE.MeshStandardMaterial({ color: 0xd7dee8, metalness: 0.45, roughness: 0.35 });
       const holder = new THREE.MeshStandardMaterial({ color: 0x4b5563, metalness: 0.3, roughness: 0.55 });
-      const floor = this.toolWidth / 2;
       if (shape) {
         // Cutting end in bright steel, the shank above it grey, the holder dark.
         const [total, , cutLength] = shape.info;
@@ -914,19 +1233,40 @@ export class Viewer {
         const rest = shape.primitives.filter((p) => p.part === 4);
         const shankParts = rest.slice(0, -1);
         const holderPart = rest[rest.length - 1];
-        if (cutting.primitives.length) this.tool.add(Viewer.lathe(Viewer.outline(cutting, cutLength, 0, floor), steel));
-        if (shankParts.length) this.tool.add(Viewer.lathe(Viewer.outline({ primitives: shankParts, info: shape.info }, holderPart ? holderPart.h0 : total, cutLength, floor), shank));
-        if (holderPart) this.tool.add(Viewer.lathe(Viewer.outline({ primitives: [holderPart], info: shape.info }, total, holderPart.h0), holder));
+        if (cutting.primitives.length) this.cutter.add(Viewer.fluted(Viewer.outline(cutting, cutLength, 0), tool));
+        if (shankParts.length) this.cutter.add(Viewer.lathe(Viewer.outline({ primitives: shankParts, info: shape.info }, holderPart ? holderPart.h0 : total, cutLength), shank));
+        // The holder drawn only when there is no CAD spindle to sit on the
+        // shank: on a machine with its own model the tool goes straight
+        // into the spindle's collet, holder and all in the CAD.
+        if (holderPart && !this.cad) this.tool.add(Viewer.lathe(Viewer.outline({ primitives: [holderPart], info: shape.info }, total, holderPart.h0), holder));
+        // The spindle the tool sticks out of: the machine's own, its nose on
+        // the collet, with the slide it rides on in the machine view; or
+        // drawn, its nose over the collet and the housing wider above it.
+        if (holderPart && this.cad) {
+          const nose = holderPart.h0 + (this.spindle ? this.spindle.gap : 0);
+          const spindle = this.cad.groups.spindle.clone();
+          const slide = this.cad.groups.zslide.clone();
+          spindle.position.z = nose;
+          slide.position.z = nose;
+          this.tool.add(spindle, slide);
+          this.toolSlide = slide;
+        } else if (holderPart) {
+          const spindle = this.spindle || { gap: 0, diameter: 0 };
+          const base = holderPart.h1 + spindle.gap;
+          const radius = spindle.diameter > 0 ? spindle.diameter / 2 : Math.max(Math.max(holderPart.r0, holderPart.r1) + 8, 28);
+          const housing = Math.max(radius * 1.5, radius + 15);
+          const body = new THREE.MeshStandardMaterial({ color: 0x8b95a5, metalness: 0.4, roughness: 0.45 });
+          this.tool.add(Viewer.lathe([
+            new THREE.Vector2(0.02, base), new THREE.Vector2(radius - 2, base), new THREE.Vector2(radius, base + 2),
+            new THREE.Vector2(radius, base + 45), new THREE.Vector2(housing, base + 60),
+            new THREE.Vector2(housing, base + 220), new THREE.Vector2(0.02, base + 220),
+          ], body));
+        }
       } else {
         const flute = Viewer.lathe([new THREE.Vector2(0.02, 0), new THREE.Vector2(3, 10), new THREE.Vector2(3, 16), new THREE.Vector2(0.02, 16)], steel);
         const above = Viewer.lathe([new THREE.Vector2(0.02, 16), new THREE.Vector2(3.5, 16), new THREE.Vector2(3.5, 80), new THREE.Vector2(0.02, 80)], shank);
         this.tool.add(flute, above);
       }
-      // A mark on the tip, where it cuts: no wider than the tool drawn.
-      const width = shape ? Math.max(shape.info[3], 0.6) : 3;
-      const dot = new THREE.Mesh(new THREE.SphereGeometry(Math.min(width, Math.max(shape ? shape.info[3] : 3, 0.6)), 16, 12), new THREE.MeshBasicMaterial({ color: 0xff7a1a }));
-      dot.position.set(0, 0, 0);
-      this.tool.add(dot);
       this.scene.add(this.tool);
     }
     const tip = new THREE.Vector3(point.x, point.y, point.z);
@@ -937,8 +1277,17 @@ export class Viewer {
     // table ones turn the part.
     this.applyTable(angles);
     if (this.mode === "machine" && chain.length) {
-      this.work.updateMatrixWorld(true);
+      this.machineGroup.updateMatrixWorld(true);
       tip.applyMatrix4(this.work.matrixWorld);
+      // With the rotaries on the table, X and Y move the table: the spindle
+      // stays over the pivot and only Z moves it.
+      if (chain.some((rotary) => rotary.mount === "table")) {
+        const pivot = this.machine.pivot || [0, 0, 0];
+        this.machineGroup.position.set(pivot[0] - tip.x, pivot[1] - tip.y, 0);
+        tip.x = pivot[0];
+        tip.y = pivot[1];
+        this.placeCad();
+      }
       axis.set(0, 0, 1);
       const head = chain.filter((rotary) => rotary.mount === "head");
       const turn = new THREE.Quaternion();
@@ -952,5 +1301,123 @@ export class Viewer {
     this.tool.position.copy(tip);
     this.tool.quaternion.setFromUnitVectors(Z, axis.normalize());
     this.tool.visible = true;
+    if (this.toolSlide) this.toolSlide.visible = this.mode === "machine";
+  }
+
+  // A lightweight pool of tiny metallic chip shards that fly off the cut.
+  buildChips() {
+    const count = 120;
+    const geometry = new THREE.BoxGeometry(1.1, 0.42, 0.28);
+    const material = new THREE.MeshStandardMaterial({ color: 0xf6d365, emissive: 0x3a2600, metalness: 0.65, roughness: 0.25 });
+    const mesh = new THREE.InstancedMesh(geometry, material, count);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.frustumCulled = false;
+    mesh.visible = false;
+    const dummy = new THREE.Object3D();
+    dummy.scale.setScalar(0);
+    dummy.updateMatrix();
+    for (let i = 0; i < count; i += 1) mesh.setMatrixAt(i, dummy.matrix);
+    this.scene.add(mesh);
+    const pool = Array.from({ length: count }, () => ({
+      alive: false, life: 0, max: 0.4,
+      px: 0, py: 0, pz: 0,
+      vx: 0, vy: 0, vz: 0,
+      rx: 0, ry: 0, rz: 0,
+      sx: 0, sy: 0, sz: 0,
+      size: 1,
+    }));
+    return { mesh, pool, next: 0, dummy, axis: new THREE.Vector3(), u: new THREE.Vector3(), v: new THREE.Vector3() };
+  }
+
+  // Spin the cutter bit and eject flying stock chips while playing a cut.
+  stepEffects(now) {
+    if (!now) return;
+    if (this.fxClock === null) {
+      this.fxClock = now;
+      return;
+    }
+    const dt = Math.min(0.05, Math.max(0, (now - this.fxClock) / 1000));
+    this.fxClock = now;
+    const playing = Boolean(this.sim && this.sim.playing);
+    if (playing && this.cutter && this.tool && this.tool.visible) {
+      // Visual spin representation (clockwise looking down the tool axis).
+      this.cutter.rotation.z -= dt * 24;
+    }
+    const chips = this.chips;
+    if (!chips) return;
+    if (playing && this.cuttingNow && this.tool && this.tool.visible) {
+      const tip = this.tool.position;
+      const shape = this.lastTool ? this.toolShapes[this.lastTool.id] : null;
+      const r = shape ? Math.max(0.5, shape.info[3]) : 3;
+      const { axis, u, v } = chips;
+      axis.copy(Z).applyQuaternion(this.tool.quaternion).normalize();
+      u.set(Math.abs(axis.z) < 0.9 ? 0 : 1, 0, Math.abs(axis.z) < 0.9 ? 1 : 0).cross(axis).normalize();
+      v.crossVectors(axis, u).normalize();
+      const emit = Math.min(4, Math.max(1, Math.round(dt * 140)));
+      for (let e = 0; e < emit; e += 1) {
+        const p = chips.pool[chips.next];
+        chips.next = (chips.next + 1) % chips.pool.length;
+        const ang = Math.random() * Math.PI * 2;
+        const ca = Math.cos(ang);
+        const sa = Math.sin(ang);
+        const up = Math.random() * Math.min(r * 1.4, 4);
+        const speed = 35 + Math.random() * 55;
+        // Tangential + outward spray from the spinning cutting edge.
+        const ox = u.x * ca + v.x * sa;
+        const oy = u.y * ca + v.y * sa;
+        const oz = u.z * ca + v.z * sa;
+        const tx = -u.x * sa + v.x * ca;
+        const ty = -u.y * sa + v.y * ca;
+        const tz = -u.z * sa + v.z * ca;
+        p.alive = true;
+        p.life = 0;
+        p.max = 0.25 + Math.random() * 0.35;
+        p.px = tip.x + ox * r * 0.9 + axis.x * up;
+        p.py = tip.y + oy * r * 0.9 + axis.y * up;
+        p.pz = tip.z + oz * r * 0.9 + axis.z * up;
+        p.vx = (ox * 0.65 + tx * 0.75) * speed + axis.x * (18 + Math.random() * 28);
+        p.vy = (oy * 0.65 + ty * 0.75) * speed + axis.y * (18 + Math.random() * 28);
+        p.vz = (oz * 0.65 + tz * 0.75) * speed + axis.z * (18 + Math.random() * 28) + 20;
+        p.rx = Math.random() * Math.PI * 2;
+        p.ry = Math.random() * Math.PI * 2;
+        p.rz = Math.random() * Math.PI * 2;
+        p.sx = (Math.random() - 0.5) * 24;
+        p.sy = (Math.random() - 0.5) * 24;
+        p.sz = (Math.random() - 0.5) * 24;
+        p.size = (0.55 + Math.random() * 0.95) * Math.min(1.5, Math.max(0.45, r / 3));
+      }
+    }
+    let any = false;
+    const { dummy, mesh, pool } = chips;
+    for (let i = 0; i < pool.length; i += 1) {
+      const p = pool[i];
+      if (!p.alive) continue;
+      p.life += dt;
+      if (p.life >= p.max) {
+        p.alive = false;
+        dummy.scale.setScalar(0);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(i, dummy.matrix);
+        continue;
+      }
+      any = true;
+      p.vz -= 360 * dt;
+      p.px += p.vx * dt;
+      p.py += p.vy * dt;
+      p.pz += p.vz * dt;
+      p.rx += p.sx * dt;
+      p.ry += p.sy * dt;
+      p.rz += p.sz * dt;
+      const fade = 1 - p.life / p.max;
+      dummy.position.set(p.px, p.py, p.pz);
+      dummy.rotation.set(p.rx, p.ry, p.rz);
+      dummy.scale.setScalar(p.size * Math.sqrt(fade));
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    }
+    if (any || mesh.visible) {
+      mesh.instanceMatrix.needsUpdate = true;
+      mesh.visible = any;
+    }
   }
 }

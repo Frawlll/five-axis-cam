@@ -12,8 +12,12 @@ import { spiral, SPIRAL_DEFAULTS } from "./spiral.mjs";
 import { rotary, ROTARY_DEFAULTS } from "./rotary.mjs";
 import { indexed, INDEXED_DEFAULTS } from "./indexed.mjs";
 import { flanks, FLANKS_DEFAULTS } from "./flanks.mjs";
+import { PASS_DIRECTIONS, PASS_DIRECTIONS_HELP } from "./direction.mjs";
 import { steep, STEEP_DEFAULTS } from "./steep.mjs";
 import { drilling, DRILLING_DEFAULTS, DRILL_CYCLES } from "./drilling.mjs";
+import { clearing, ADAPTIVE_DEFAULTS, SPIRAL_ROUGHING_DEFAULTS } from "./clearing.mjs";
+import { scallop, pencil, SCALLOP_DEFAULTS, PENCIL_DEFAULTS } from "./scallop.mjs";
+import { boring, BORING_DEFAULTS, THREADING_DEFAULTS } from "./boring.mjs";
 import { AXIS_MODES } from "../toolaxis.mjs";
 import { ORIGIN_CHOICES } from "../setup.mjs";
 
@@ -83,7 +87,7 @@ const FEEDS_FIELDS = () => group("Feeds and speeds", [
 const LINKING_FIELDS = () => group("Linking", [
   choice("linking", "Between passes", [["retract", "Retract to the clearance plane"], ["link", "Lift and slide when close and clear"], ["stay-down", "Stay at cutting height when clear"]], ""),
   number("clearance", "Clearance", "Height above the stock for rapids.", { unit: "mm", step: 0.5, min: 0.1 }),
-  number("linkDistance", "Link distance", "Pass ends closer than this may be linked instead of retracted.", { unit: "mm", step: 0.5, min: 0.1 }),
+  number("linkDistance", "Link distance", "Pass ends closer than this slide at the link height. Where the tool is tilted (5-axis work), the tool backs out along its own axis and travels low to the next pass whenever that way is clear, however far apart the passes are, instead of rising to the clearance plane; the plane is still used where no low way is clear.", { unit: "mm", step: 0.5, min: 0.1 }),
   number("linkHeight", "Link height", "Lift used by a link.", { unit: "mm", step: 0.1, min: 0.05 }),
   number("maxAngleStep", "Largest rotary step", "Moves are broken so no block turns more than this.", { unit: "deg", step: 1, min: 0.1 }),
 ]);
@@ -132,7 +136,7 @@ export const STRATEGIES = {
     fields: [
       ...pattern,
       number("angle", "Pass angle", "Direction of the passes in the XY plane; 0 runs along X.", { unit: "deg", step: 1 }),
-      choice("direction", "Pass direction", [["zigzag", "Zigzag"], ["one-way", "One way"]], "One way keeps climb or conventional milling the same on every pass."),
+      choice("direction", "Pass direction", PASS_DIRECTIONS, PASS_DIRECTIONS_HELP),
       number("extension", "Pass extension", "How far passes carry on past the edge of the part. Empty for the tool radius.", { unit: "mm", step: 0.5, min: 0 }),
       number("skipSteeperThan", "Skip surfaces steeper than", "Leaves steeper slopes to another operation. Empty for none.", { unit: "deg", step: 1, min: 0 }),
       number("skipShallowerThan", "Skip surfaces shallower than", "Leaves gentler slopes to another operation. Empty for none.", { unit: "deg", step: 1, min: 0 }),
@@ -150,7 +154,7 @@ export const STRATEGIES = {
     fields: [
       ...pattern,
       number("angle", "Pass angle", "Direction of the passes over the gentle slopes.", { unit: "deg", step: 1 }),
-      choice("direction", "Pass direction", [["zigzag", "Zigzag"], ["one-way", "One way"]], ""),
+      choice("direction", "Pass direction", PASS_DIRECTIONS, PASS_DIRECTIONS_HELP),
       number("crossoverAngle", "Crossover angle", "Steeper than this counts as steep.", { unit: "deg", step: 1, min: 1, max: 89 }),
       number("restMaterial", "Machine only where stock remains", "", { unit: "mm", step: 0.05, min: 0 }),
       ...COMMON_FIELDS(),
@@ -169,7 +173,7 @@ export const STRATEGIES = {
       number("onlySteeperThan", "Only surfaces steeper than", "Contours are cut only where the wall leans more than this from flat. 0 for all.", { unit: "deg", step: 1, min: 0 }),
       number("contourSmoothing", "Contour smoothing", "Passes of smoothing over the traced contours.", { step: 1, min: 0 }),
       flag("fromStockTop", "Start at the stock top", "Begin the first height at the stock instead of the model."),
-      flag("climb", "Climb mill", "Keep the material on the left of the feed."),
+      flag("climb", "Climb mill", "Keep the uncut material on the tool's right with a clockwise spindle, on its left with a counter-clockwise one. Off for conventional milling."),
       ...COMMON_FIELDS(),
     ],
     run: waterline,
@@ -189,6 +193,37 @@ export const STRATEGIES = {
     ],
     run: spiral,
     usesStock: (operation) => Number(operation.restMaterial) > 0,
+  },
+  scallop: {
+    title: "Constant scallop",
+    group: "Finishing",
+    help: "Passes that follow the edge of the surface inwards, the same distance apart along the surface whatever its slope, so the ridges between them are even. From above, the tool upright. Walls steeper than the limit are left for Waterline finish.",
+    defaults: { ...SCALLOP_DEFAULTS, feed: 500, plunge: 200, spindle: 10000, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "" },
+    fields: [
+      number("stepover", "Stepover", "Distance between passes, measured along the surface.", { unit: "mm", step: 0.05, min: 0.03 }),
+      number("scallop", "Scallop height", "Height of the ridges to leave; it sets the stepover from the tool. Empty to use the stepover above.", { unit: "mm", step: 0.001, min: 0.0005, optional: true }),
+      number("pointSpacing", "Point spacing", "Distance between points along a pass.", { unit: "mm", step: 0.1, min: 0.05 }),
+      number("steepest", "Steepest surface", "Surfaces steeper than this from flat are left out.", { unit: "deg", step: 1, min: 5, max: 82 }),
+      choice("order", "Order", [["inward", "From the edge in"], ["outward", "From the middle out"]], ""),
+      choice("direction", "Milling direction", [["climb", "Climb"], ["conventional", "Conventional"]], "Climb keeps the uncut material on the tool's right with a clockwise spindle."),
+      ...COMMON_FIELDS(false),
+    ],
+    run: scallop,
+  },
+  pencil: {
+    title: "Pencil finish",
+    group: "Finishing",
+    help: "One pass along every inside corner, where the tool touches both faces at once: cleans out what a larger tool, or passes across the corner, left there. From above, the tool upright. Use a ball or bull nose no smaller than the corner's own radius.",
+    defaults: { ...PENCIL_DEFAULTS, feed: 500, plunge: 200, spindle: 10000, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, stockLeave: 0, axialLeave: 0, maxLift: "", normalSmoothing: "" },
+    fields: [
+      number("pointSpacing", "Point spacing", "Distance between points along a pass.", { unit: "mm", step: 0.1, min: 0.05 }),
+      number("cornerAngle", "Least corner angle", "Corners where the two faces turn less than this are left alone.", { unit: "deg", step: 1, min: 3, max: 85 }),
+      number("shortest", "Shortest pass", "Corners shorter than this are left out.", { unit: "mm", step: 0.5, min: 0 }),
+      number("sidePasses", "Passes to each side", "Extra passes beside the corner, cut before it. 0 for the corner alone.", { step: 1, min: 0, max: 20 }),
+      number("stepover", "Side stepover", "Distance between the extra passes.", { unit: "mm", step: 0.05, min: 0.01 }),
+      ...COMMON_FIELDS(false),
+    ],
+    run: pencil,
   },
   rotary: {
     title: "Rotary",
@@ -218,7 +253,7 @@ export const STRATEGIES = {
       number("coneAngle", "Cone angle", "A surface belongs to a direction when its normal is within this of it.", { unit: "deg", step: 1, min: 1, max: 89 }),
       ...pattern,
       number("angle", "Pass angle", "Direction of the passes in the plane across the tool: 0 round the part, 90 along it.", { unit: "deg", step: 1 }),
-      choice("direction", "Pass direction", [["zigzag", "Zigzag"], ["one-way", "One way"]], ""),
+      choice("direction", "Pass direction", PASS_DIRECTIONS, PASS_DIRECTIONS_HELP),
       choice("overlap", "Where directions overlap", [["nearest", "Cut from the nearest direction"], ["all", "Cut from every direction within the cone"]], "A surface that faces several directions: cut once, from the one it faces most squarely, or from each of them."),
       group("Limits", [
         number("zMin", "From height", "Cut the surface from this height up, in work coordinates. Leave empty for the model's bottom.", { unit: "mm", step: 0.5, optional: true }),
@@ -241,7 +276,7 @@ export const STRATEGIES = {
       number("outward", "Swing to the outside", "How far the lean swings from straight at the wall towards the outside of the part, so that over a groove the shank passes the wall across rather than into it. 0 to lean straight at the wall.", { unit: "deg", step: 5, min: 0, max: 80 }),
       number("onlySteeperThan", "Only surfaces steeper than", "The outline is cut only where the wall leans more than this from flat. 0 for all.", { unit: "deg", step: 1, min: 0 }),
       number("contourSmoothing", "Contour smoothing", "Passes of smoothing over the traced outline.", { step: 1, min: 0 }),
-      choice("direction", "Pass direction", [["zigzag", "Down one sample, up the next"], ["one-way", "One way"]], ""),
+      choice("direction", "Pass direction", [["zigzag", "Both ways: down one, up the next"], ["one-way", "One way: up each"]], "The passes run along the wall with the feed square to it, where climb and conventional milling do not apply."),
       group("Limits", [
         number("zMin", "From height", "Run the passes from this height up, in work coordinates. Leave empty for the model's bottom.", { unit: "mm", step: 0.5, optional: true }),
         number("zMax", "To height", "Run the passes up to this height. Leave empty for the model's top.", { unit: "mm", step: 0.5, optional: true }),
@@ -262,7 +297,7 @@ export const STRATEGIES = {
       number("stepover", "Stepover", "", { unit: "mm", step: 0.1, min: 0.05 }),
       number("pointSpacing", "Point spacing", "", { unit: "mm", step: 0.1, min: 0.05 }),
       number("angle", "Pass angle", "", { unit: "deg", step: 1 }),
-      choice("direction", "Pass direction", [["zigzag", "Zigzag"], ["one-way", "One way"]], ""),
+      choice("direction", "Pass direction", PASS_DIRECTIONS, PASS_DIRECTIONS_HELP),
       QUALITY_FIELDS(),
       number("rampLength", "Ramp length", "A pass that starts in material ramps in over this distance. 0 to plunge.", { unit: "mm", step: 0.5, min: 0 }),
       number("rampFeed", "Ramp feed", "Percent of the cutting feed on ramps.", { unit: "%", step: 5, min: 1, max: 100 }),
@@ -276,6 +311,46 @@ export const STRATEGIES = {
       LINKING_FIELDS(),
     ],
     run: roughing,
+    needsStock: true,
+  },
+  adaptive: {
+    title: "Adaptive roughing",
+    group: "Roughing",
+    help: "Stock comes off in deep layers with a narrow, steady bite: the way is steered so the cutter never takes more than the width of cut, not even in corners. It starts from the open side of the stock, or down a helix where there is none. From above only; follow it with Roughing for what is under overhangs.",
+    defaults: { ...ADAPTIVE_DEFAULTS, feed: 800, plunge: 300, spindle: 8000, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, maxLift: "", normalSmoothing: "" },
+    fields: [
+      number("stepdown", "Stepdown", "Depth removed per layer. With a narrow cut this can be deep, up to the flute length.", { unit: "mm", step: 0.5, min: 0.05 }),
+      number("stepover", "Width of cut", "The most the cutter bites off sideways, held to within a quarter. At most half the tool's diameter.", { unit: "mm", step: 0.1, min: 0.05 }),
+      number("pointSpacing", "Point spacing", "", { unit: "mm", step: 0.1, min: 0.05 }),
+      choice("direction", "Milling direction", [["climb", "Climb"], ["conventional", "Conventional"]], "Climb keeps the uncut material on the tool's right with a clockwise spindle."),
+      QUALITY_FIELDS(),
+      number("helixAngle", "Helix angle", "How steeply the tool goes down where it has to start in solid stock.", { unit: "deg", step: 0.5, min: 0.5, max: 20 }),
+      number("rampFeed", "Helix feed", "Percent of the cutting feed on the way down.", { unit: "%", step: 5, min: 1, max: 100 }),
+      flag("fromStockTop", "Start at the stock top", "Layers start at the stock instead of the model top."),
+      FEEDS_FIELDS(),
+      LINKING_FIELDS(),
+    ],
+    run: clearing,
+    needsStock: true,
+  },
+  spiralrough: {
+    title: "Spiral roughing",
+    group: "Roughing",
+    help: "Every layer is one spiral from outside the stock in to its middle, without the turns of straight rows. Best on round stock and parts; where the model stands in the way the spiral is broken and picked up again beyond it. From above only.",
+    defaults: { ...SPIRAL_ROUGHING_DEFAULTS, feed: 800, plunge: 300, spindle: 8000, spindleDirection: "cw", linking: "link", clearance: 5, linkDistance: 10, linkHeight: 1, maxAngleStep: 5, maxLift: "", normalSmoothing: "" },
+    fields: [
+      number("stepdown", "Stepdown", "Depth removed per layer.", { unit: "mm", step: 0.1, min: 0.05 }),
+      number("stepover", "Stepover", "How much nearer the middle each turn is.", { unit: "mm", step: 0.1, min: 0.05 }),
+      number("pointSpacing", "Point spacing", "", { unit: "mm", step: 0.1, min: 0.05 }),
+      choice("direction", "Milling direction", [["climb", "Climb"], ["conventional", "Conventional"]], "Climb keeps the uncut material on the tool's right with a clockwise spindle."),
+      QUALITY_FIELDS(),
+      number("rampLength", "Ramp length", "A piece that starts in material ramps in over this distance. 0 to plunge.", { unit: "mm", step: 0.5, min: 0 }),
+      number("rampFeed", "Ramp feed", "Percent of the cutting feed on ramps.", { unit: "%", step: 5, min: 1, max: 100 }),
+      flag("fromStockTop", "Start at the stock top", "Layers start at the stock instead of the model top."),
+      FEEDS_FIELDS(),
+      LINKING_FIELDS(),
+    ],
+    run: clearing,
     needsStock: true,
   },
   facing: {
@@ -296,7 +371,7 @@ export const STRATEGIES = {
       number("stepover", "Stepover", "", { unit: "mm", step: 0.5, min: 0.05 }),
       number("pointSpacing", "Point spacing", "", { unit: "mm", step: 0.5, min: 0.05 }),
       number("angle", "Pass angle", "", { unit: "deg", step: 1 }),
-      choice("direction", "Pass direction", [["zigzag", "Zigzag"], ["one-way", "One way"]], ""),
+      choice("direction", "Pass direction", PASS_DIRECTIONS, PASS_DIRECTIONS_HELP),
       number("axialLeave", "Stock to leave", "Material left above the model.", { unit: "mm", step: 0.05, min: 0 }),
       number("stockLeave", "Stock to leave on the walls", "How far the cutter keeps off the model's sides.", { unit: "mm", step: 0.05, min: 0 }),
       number("rampLength", "Ramp length", "A pass that starts in material ramps in over this distance. 0 to plunge.", { unit: "mm", step: 0.5, min: 0 }),
@@ -348,7 +423,62 @@ export const STRATEGIES = {
     run: drilling,
     direct: true,
   },
+  boring: {
+    title: "Helical boring",
+    group: "Other",
+    help: "Holes larger than the tool, cut by circling down inside them and once round on the floor. No hole needs drilling first. The hole must be in the model.",
+    defaults: { ...BORING_DEFAULTS, feed: 500, plunge: 200, spindle: 8000, spindleDirection: "cw" },
+    fields: [
+      text("holes", "Holes", "One hole per line: X Y, or X Y depth, or X Y top bottom.", { multiline: true }),
+      number("diameter", "Hole diameter", "Finished diameter.", { unit: "mm", step: 0.1, min: 0.1 }),
+      number("depth", "Depth", "Depth of every hole that does not give its own.", { unit: "mm", step: 0.1, min: 0.01 }),
+      number("pitch", "Drop per turn", "How far down each turn goes.", { unit: "mm", step: 0.1, min: 0.01 }),
+      number("stepover", "Stepover", "Between one circle and the next, in a hole too wide to cut in one.", { unit: "mm", step: 0.1, min: 0.01 }),
+      number("stockLeave", "Stock to leave", "Material left on the wall.", { unit: "mm", step: 0.05, min: 0 }),
+      number("clearance", "Clearance", "Height above the stock for rapids.", { unit: "mm", step: 0.5, min: 0.1 }),
+      number("rapidHeight", "Rapid height", "Height above the hole where the feed begins.", { unit: "mm", step: 0.1, min: 0.1 }),
+      number("feed", "Feed", "Feed of the cutting edge along the wall; the tool's centre goes slower.", { unit: "mm/min", step: 10, min: 1 }),
+      number("plunge", "Plunge feed", "", { unit: "mm/min", step: 10, min: 1 }),
+      number("spindle", "Spindle speed", "", { unit: "rpm", step: 100, min: 1 }),
+      choice("spindleDirection", "Spindle direction", [["cw", "Clockwise (M3)"], ["ccw", "Counter-clockwise (M4)"]], ""),
+    ],
+    run: boring,
+    direct: true,
+  },
+  threading: {
+    title: "Thread milling",
+    group: "Other",
+    help: "Internal 60° threads (metric, UN) milled in a hole that is already there. Enter the thread mill as a flat tool: its cutting diameter, the height of its teeth as flute length, and its neck as shank diameter. The depth is where the tool's tip goes; the last half turn at each end is the way in and out.",
+    defaults: { ...THREADING_DEFAULTS, feed: 200, plunge: 200, spindle: 6000, spindleDirection: "cw" },
+    fields: [
+      text("holes", "Holes", "One hole per line: X Y, or X Y depth, or X Y top bottom.", { multiline: true }),
+      number("diameter", "Thread diameter", "Nominal (major) diameter: 8 for M8. Adjust it to fit the gauge.", { unit: "mm", step: 0.01, min: 0.5 }),
+      number("pitch", "Thread pitch", "", { unit: "mm", step: 0.05, min: 0.1 }),
+      number("depth", "Depth", "How deep the tip goes in every hole that does not give its own.", { unit: "mm", step: 0.1, min: 0.01 }),
+      choice("hand", "Thread hand", [["right", "Right-hand"], ["left", "Left-hand"]], ""),
+      number("rows", "Rows of teeth", "How many pitches the cutter makes at once. 1 for a single-point thread mill.", { step: 1, min: 1, max: 60 }),
+      number("radialPasses", "Passes", "How many times round before the thread is at full depth.", { step: 1, min: 1, max: 10 }),
+      number("clearance", "Clearance", "Height above the stock for rapids.", { unit: "mm", step: 0.5, min: 0.1 }),
+      number("rapidHeight", "Rapid height", "Height above the hole where the feed begins.", { unit: "mm", step: 0.1, min: 0.1 }),
+      number("feed", "Feed", "Feed of the cutting edge along the thread; the tool's centre goes slower.", { unit: "mm/min", step: 10, min: 1 }),
+      number("plunge", "Plunge feed", "", { unit: "mm/min", step: 10, min: 1 }),
+      number("spindle", "Spindle speed", "", { unit: "rpm", step: 100, min: 1 }),
+      choice("spindleDirection", "Spindle direction", [["cw", "Clockwise (M3)"], ["ccw", "Counter-clockwise (M4)"]], ""),
+    ],
+    run: boring,
+    direct: true,
+    needsStock: true,
+  },
 };
+
+const STEPOVER_MODE_FIELD = choice("stepoverMode", "Stepover as", [["mm", "Distance (mm)"], ["percent", "% of tool diameter"]], "Set stepover in millimetres or as a percentage of the tool's diameter.");
+for (const definition of Object.values(STRATEGIES)) {
+  const index = definition.fields.findIndex((field) => field.key === "stepover");
+  if (index >= 0) {
+    definition.defaults.stepoverMode = "mm";
+    definition.fields.splice(index + 1, 0, STEPOVER_MODE_FIELD);
+  }
+}
 
 // A text field holding numbers ("X Y" or "X Y Z") becomes an array.
 function parseNumbers(value, count, label) {
@@ -452,7 +582,7 @@ export function normalizeOperation(input = {}) {
     if (!directions.length) throw new Error("Indexed machining needs at least one direction.");
     operation.directions = directions;
   }
-  if (operation.strategy === "drilling") operation.holes = parseHoles(operation.holes);
+  if (["drilling", "boring", "threading"].includes(operation.strategy)) operation.holes = parseHoles(operation.holes);
   return operation;
 }
 

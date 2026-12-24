@@ -3,6 +3,7 @@
 // (3-axis) or steered along the surface (5-axis).
 
 import { surfaceField, sampleField } from "../field.mjs";
+import { passDirection, oneWayForward, heldAxis } from "./direction.mjs";
 
 function positive(value, name) {
   const number = Number(value);
@@ -34,7 +35,7 @@ export async function parallel({ backend, tool, setup, params, onProgress = () =
   const stepover = positive(params.stepover, "Stepover");
   const spacing = positive(params.pointSpacing, "Point spacing");
   const angle = Number(params.angle) || 0;
-  const direction = params.direction === "one-way" ? "one-way" : "zigzag";
+  const direction = passDirection(params);
   const skipSteeperThan = optional(params.skipSteeperThan, "Skip surfaces steeper than");
   const skipShallowerThan = optional(params.skipShallowerThan, "Skip surfaces shallower than");
   const restMaterial = optional(params.restMaterial, "Machine only where stock remains");
@@ -70,7 +71,18 @@ export async function parallel({ backend, tool, setup, params, onProgress = () =
   let skippedRest = 0;
   for (let row = 0; row < rows; row += 1) {
     const v = v0 + row * rowStep;
-    const forward = direction === "one-way" || row % 2 === 0;
+    // The rows are cut in order, so the stock not yet cut lies on the far
+    // side of each one, towards +across: which way keeps it on the tool's
+    // right is judged over the first of the surface the row meets.
+    let oneWay = null;
+    if (direction !== "zigzag") {
+      for (let step = 0; step < count && oneWay === null; step += 1) {
+        const [x, y] = point(u0 + step * colStep, v);
+        const sample = sampleField(field, x, y);
+        if (sample.hit) oneWay = oneWayForward(direction, [along[0], along[1], 0], heldAxis(params.axis, sample.n), [across[0], across[1], 0], params.spindleDirection) ?? true;
+      }
+    }
+    const forward = oneWay === null ? row % 2 === 0 : oneWay;
     const sign = forward ? 1 : -1;
     const feed = [sign * along[0], sign * along[1], 0];
     let run = [];

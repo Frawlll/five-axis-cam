@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { PART, TOOL_TYPES, normalizeTool, toolIssues, defaultTools, toolPrimitives, toolShape, grownTool, scallopHeight, stepoverForScallop, profileRadius, profileClearance, radiusAtFlute, describeTool } from "../engine/core/tool.mjs";
+import { PART, TOOL_TYPES, normalizeTool, toolIssues, defaultTools, toolPrimitives, toolShape, grownTool, scallopHeight, stepoverForScallop, profileRadius, profileClearance, radiusAtFlute, describeTool, contactTip, inMachine, toolLength, SPINDLE_LENGTH } from "../engine/core/tool.mjs";
 import { close, closeVector } from "./helpers.mjs";
 
 const ball = (extra = {}) => normalizeTool({ id: "b", name: "6 mm ballnose", type: "ball", diameter: 6, flute: 18, stickout: 30, number: 1, holderDiameter: 12, flutes: 2, ...extra });
@@ -109,6 +109,46 @@ test("the shape the engines receive", () => {
   closeVector(toolShape(normalizeTool({ type: "flat", diameter: 10, flute: 25 })).info, [85, 7, 25, 5], 1e-9);
   // A tool that says how long its holder is, is that long.
   close(toolShape(ball({ holderLength: 25 })).info[0], 55, 1e-9);
+});
+
+test("a tapered ball's taper ends at its shank", () => {
+  const tool = normalizeTool({ type: "taperball", diameter: 1, flute: 35, stickout: 50, taperAngle: 4.68, tipDiameter: 1, shankDiameter: 6.35, holderDiameter: 35, holderLength: 35 });
+  const angle = (4.68 * Math.PI) / 180;
+  close(profileRadius(tool, 20), 0.5 * Math.cos(angle) + (20 - 0.5 * (1 - Math.sin(angle))) * Math.tan(angle), 1e-9, "still tapering at 20 mm");
+  close(profileRadius(tool, 33.1), 3.170, 0.001, "nearly the shank");
+  close(profileRadius(tool, 33.3), 3.175, 1e-9, "the shank's width");
+  close(profileRadius(tool, 35), 3.175, 1e-9, "the shank's width at the top of the flute");
+  const parts = toolPrimitives(tool).filter((p) => p.part === PART.FLUTE);
+  assert.equal(parts.length, 2, "a cone, then a cylinder");
+  close(parts[0].r1, 3.175, 1e-9);
+  close(parts[1].r0, 3.175, 1e-9);
+  close(parts[1].h0, parts[0].h1, 1e-9);
+  assert.ok(parts[0].h1 > 33 && parts[0].h1 < 33.3, `the taper ends at ${parts[0].h1}`);
+  // Its tip sphere is on the axis, whatever the tool's largest diameter.
+  const wide = normalizeTool({ type: "taperball", diameter: 6, flute: 35, taperAngle: 4.68, tipDiameter: 1 });
+  closeVector(contactTip(wide, [0, 0, 1], [0.6, 0, 0.8], [0, 0, 0]), [0.3, 0, -0.1], 1e-9);
+});
+
+test("the spindle nose above the collet, from the machine's settings", () => {
+  const tool = ball();
+  assert.equal(toolLength(tool), 70, "tip to collet plus the collet, without a spindle");
+  assert.equal(inMachine(tool).spindle, null, "a machine that says nothing of its spindle adds none");
+  const machine = { spindleGap: 10, spindleDiameter: 65 };
+  const hung = inMachine(tool, machine);
+  close(toolLength(hung), 80, 1e-9, "the nose is a gap above the collet");
+  const parts = toolPrimitives(hung);
+  const nose = parts[parts.length - 1];
+  assert.equal(nose.part, PART.HOLDER);
+  close(nose.h0, 80, 1e-9);
+  close(nose.h1, 80 + SPINDLE_LENGTH, 1e-9);
+  close(nose.r0, 32.5, 1e-9);
+  // As a radius at a height: the collet, then the nose.
+  close(profileRadius(hung, 75), 6, 1e-9);
+  close(profileRadius(hung, 85), 32.5, 1e-9);
+  close(toolShape(hung).info[1], 32.5, 1e-9, "the widest part of the whole tool");
+  // A machine that says nothing of its spindle changes nothing.
+  assert.equal(toolLength(inMachine(tool, { spindleGap: 10 })), 70);
+  assert.equal(toolLength(inMachine(tool, null)), 70);
 });
 
 test("stock to leave grows the cutting end", () => {

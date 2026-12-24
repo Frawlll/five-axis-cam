@@ -212,14 +212,17 @@ Five sections, every value editable:
    pivot's Z from the work zero follows from it and from how far the zero sits
    above the jaw tips (Workpiece tab): with the zero 5 mm above them the pivot
    is at Z -56.35, and the jaws are drawn to match.
-4. **Travels and feeds**: the travel of X, Y and Z, feed and rapid rates,
+4. **Spindle**: how far the face of the spindle nose stands above the top of
+   the collet, and how wide the nose is. The nose is kept clear of the part
+   like the collet is; left blank it is not checked.
+5. **Travels and feeds**: the travel of X, Y and Z, feed and rapid rates,
    the spindle's top speed. The travels are measured from the work zero and
    apply where the linear axes carry the tool: with the rotaries on the table,
    or none, the spindle nose, which stands above the tool tip by the tool's
-   length (tip to collet plus holder height), so a long tool needs that much
-   more room above and reaches that much further below; with rotaries on the
-   head, the head's centre.
-5. **Control**: TCP on or off, work offset (G54 ...), program number, decimal
+   length (tip to collet plus the collet's height, plus the collet-to-spindle
+   distance), so a long tool needs that much more room above and reaches
+   that much further below; with rotaries on the head, the head's centre.
+6. **Control**: TCP on or off, work offset (G54 ...), program number, decimal
    places, how far a rotary that turns without end may wind up before the
    program brings it back near zero at a retract ("Unwind after"; 0 for never,
    on an axis with slip rings and nothing trailing), line numbers, modal
@@ -239,14 +242,20 @@ being quietly replaced.
 | --- | --- |
 | **Simultaneous 5-axis** | The whole surface in one operation with the cutter held along it: steep faces cut as outlines at each height with the tool leaning on them, gentle faces as rings, all in one continuous 5-axis program. It is the one to use for a part with detail all round, such as a head. |
 | **Roughing** | Stock comes off one layer at a time with a flat cutter; what the model is in the way of is left for a smaller tool. Then the table is turned by itself to the positions that reach what the layers from above leave beside and under the part. |
+| **Adaptive roughing** | Deep layers with a narrow, steady bite: the way is steered so the cutter never takes more than a quarter over the width of cut, corners included. Starts from the open side of the stock, or down a helix. From above only. |
+| **Spiral roughing** | Every layer one spiral from outside the stock to its middle, then once round the model. From above only. |
 | **Facing** | Squaring the top of the stock down to the model. |
 | **Parallel finish** | Straight passes across the part at one stepover: vertical (3-axis) or steered along the surface (5-axis). |
 | **Steep and shallow** | Gentle slopes get passes one way and steep slopes passes across them. |
 | **Waterline finish** | The outline of the part at a series of heights: an even cusp on steep walls. |
 | **Spiral, circular and radial** | One continuous spiral, rings, or rays out of a centre. |
+| **Constant scallop** | Passes that follow the edge of the surface inwards, the same distance apart along the surface whatever its slope. The tool upright; walls are left for Waterline finish. |
+| **Pencil finish** | One pass, or a few side by side, along every inside corner the tool touches on both sides. The tool upright. |
 | **Rotary** | A part held on the rotary axis: a helix around Z while the part turns. |
 | **Indexed 3+2** | The part is finished from a list of fixed directions: the table indexes to each and the surfaces that face it are cut in straight passes with the rotaries still, so nothing turns without end. Each surface is cut from the direction it faces most closely, passes can run along the part, and a height band can be given. |
 | **Flank finish** | The part is sliced by a level plane in the middle of a height band, and round that outline every wall gets a straight pass along Z with the ball leaning against it from the side it faces. Grooves and splines too narrow for the tool to stand over are cut along their length that way, each wall in its turn, with the rotaries still. Holes in the slice are left alone. || **Drilling** | Holes from a list, as canned cycles (drill G81, peck G83, chip break G73, ream G85, rigid tap G84) or with plain pecks where a cycle cannot run. |
+| **Helical boring** | Holes larger than the tool, circled down and once round on the floor. |
+| **Thread milling** | Internal 60° threads, right- or left-hand, single-point or with several rows of teeth, in a hole already cut. |
 
 Each operation has its feeds (cutting and plunge feed, spindle speed and
 direction), stock to leave, how passes are joined (retract to the clearance
@@ -286,8 +295,11 @@ A tool is its dimensions. **Tip to collet** is how far the tool tip is from
 the collet: measure it on each tool as it is set up. Everything above it,
 the collet nut and holder with their diameter and height, is kept clear of
 the part just as the cutter is, which matters most when the tool leans. The
-top of the tool is taken as the spindle nose, where the Z travel is checked,
-so its holder height should reach to where the holder enters the spindle.
+top of the collet should reach to where the holder enters the spindle;
+above it the machine's spindle nose follows (Machine: collet to spindle).
+A tapered ball's taper ends where it is as wide as its shank diameter, and
+the flutes above that are the shank's width: a 1 mm tip at 4.68 degrees in a
+6.35 mm shank tapers for 33.2 mm.
 
 ### Tool axis
 
@@ -398,9 +410,30 @@ other), a project saved as a file, and the server's API.
 | `bin/cam-gpu-engine.exe` | The built CUDA engine. Rebuilt with `gpu\build.bat` or `npm run build`, which needs the CUDA Toolkit and the Visual Studio C++ build tools. |
 | `web/` | The page: `app.js`, the viewer (`viewer.js`), the machine wizard (`machines.js`), the tools (`tools.js`), the operations (`operations.js`), the program (`program.js`), the model and workpiece tabs, and the style. |
 | `lib/` | three.js r128 and OrbitControls, so the page works offline. |
+| `tools/import-machine.mjs` | Makes the simulation's model of a machine from its STEP file. |
+| `data/machine-models/` | The rules that cut a machine's STEP into the parts that move (`<machine>.parts.json`), and the model made from them. |
 | `test/` | The test suite. |
 | `yourMesh.stl` | A 3D scan (467,196 triangles) the program was tested on, and the part the timings under Run it were measured on. It is not needed to run the program. |
 | `data/` | Your machines, tools and projects (made on the first run). |
+
+## The machine's own model
+
+The simulation draws a plain table, chuck and spindle unless the machine has
+a model made from its CAD. To make one, write
+`data/machine-models/<machine id>.parts.json`: the STEP file (its path from
+the project folder) and the rules that say which parts ride on X, on Y, on
+the cradle, on the chuck and on the Z slide (`bc-trunnion.parts.json` is an
+example). Then run:
+
+```
+npm install --no-save occt-import-js
+node tools/import-machine.mjs <machine id> --cache machine.cache.json
+```
+
+It reads the STEP (a large one takes minutes; `--cache` keeps the
+tessellation so a change to the rules runs in seconds), lists any part no
+rule placed, and writes `<machine id>.json` and `.bin`, which the page loads
+for that machine. The STEP and the model are not kept in git.
 
 ## Limits
 
@@ -429,7 +462,9 @@ other), a project saved as a file, and the server's API.
 MIT: see `LICENSE`. Three small parts come from elsewhere and keep their own
 terms, given in full in `THIRD_PARTY_LICENSES.md`: three.js and two Feather
 icons, both MIT, and two closest-point routines from a textbook, used with
-its credit.
+its credit. The machine importer uses occt-import-js (LGPL-2.1, built on Open
+CASCADE), which is installed when it is wanted and is not part of the
+program.
 
 This project is not affiliated with any maker of CNC machines, controls or
 CAM software. Product names in this documentation belong to their owners.
