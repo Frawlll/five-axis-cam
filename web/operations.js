@@ -94,6 +94,8 @@ export function renderOperations(panel) {
         onward = true;
       }
     }
+    // Flush any in-progress form edits to the server before starting the job.
+    await app.saveProject();
     await app.runJob(() => api.generate(project.id, request, onward));
   };
 

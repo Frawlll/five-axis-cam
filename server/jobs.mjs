@@ -152,7 +152,7 @@ export class Jobs {
   async generate(job, progress) {
     const { index } = job.payload;
     const onward = job.payload.onward === true;
-    const { project, machine, tools, modelBounds } = await this.context(job.projectId);
+    let { project, machine, tools, modelBounds } = await this.context(job.projectId);
     if (!project.operations.length) throw new Error("The project has no operations.");
     const letters = machine.chain.map((rotary) => rotary.letter);
     const first = Number.isInteger(index) ? index : project.operations.findIndex((operation) => operation.state !== "ready");
@@ -207,27 +207,39 @@ export class Jobs {
         await this.store.writeBinary(this.store.operationFile(project.id, at, "path"), packToolpath(result.toolpath, letters));
         if (result.stockAfter) await this.store.writeBinary(this.store.operationFile(project.id, at, "stock"), result.stockAfter);
         if (result.solidAfter) await this.store.writeBinary(this.store.operationFile(project.id, at, "solid"), deflateSync(Buffer.from(result.solidAfter)));
-        // Keep the settings with their defaults filled in.
-        Object.assign(operation, result.operation);
-        operation.state = "ready";
-        operation.error = null;
-        operation.letters = letters;
-        operation.stats = publicStats(result.stats);
-        operation.info = result.info || {};
-        operation.warnings = result.warnings || [];
-        operation.workpiece = { stock: result.setup.stock, model: result.setup.model, aboveJaws: result.setup.aboveJaws };
-        const cycles = cycleList(result.toolpath);
-        if (cycles.length) operation.cycles = cycles;
-        else delete operation.cycles;
-        operation.generatedAt = new Date().toISOString();
+        // Re-read the project from disk before saving so any edits the user
+        // made to this or other operations while the job ran are preserved.
+        const latest = await this.store.project(job.projectId);
+        const target = latest.operations[at];
+        if (target && target.id === operation.id) {
+          for (const [key, value] of Object.entries(result.operation || {})) {
+            if (target[key] === undefined) target[key] = value;
+          }
+          target.state = "ready";
+          target.error = null;
+          target.letters = letters;
+          target.stats = publicStats(result.stats);
+          target.info = result.info || {};
+          target.warnings = result.warnings || [];
+          target.workpiece = { stock: result.setup.stock, model: result.setup.model, aboveJaws: result.setup.aboveJaws };
+          const cycles = cycleList(result.toolpath);
+          if (cycles.length) target.cycles = cycles;
+          else delete target.cycles;
+          target.generatedAt = new Date().toISOString();
+        }
+        await this.store.saveProject(latest);
+        project = latest;
       } catch (error) {
         if (error && error.cancelled) throw error;
-        operation.state = "error";
-        operation.error = error.message;
-        await this.store.saveProject(project);
+        const latest = await this.store.project(job.projectId).catch(() => project);
+        const target = latest.operations[at];
+        if (target && target.id === operation.id) {
+          target.state = "error";
+          target.error = error.message;
+        }
+        await this.store.saveProject(latest);
         throw error;
       }
-      await this.store.saveProject(project);
       if (Number.isInteger(index) && !onward) break;
     }
   }
